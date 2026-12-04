@@ -5,7 +5,7 @@ const { selectYieldPredictionParameters, extractGrowthStageData } = require('../
 // Ratchets forward to tests.length after every task — represents "tests that existed
 // before the CURRENT task's changes", not a fixed historical constant. If this is not
 // bumped, "new" count keeps counting tests added in past sessions as if they were new.
-const baselineCount = 41;
+const baselineCount = 42;
 
 const tests = [
     {
@@ -133,6 +133,30 @@ const tests = [
             assert.strictEqual(plCandidates.length, 1, 'Should filter out all records from the same day as latest');
             assert.strictEqual(plCandidates[0].capturedDateTime, '2026-08-05T09:00:00Z', 'PL candidate should be from a previous day');
             assert.strictEqual(plCandidates[0].provider, 'sentinel', 'PL candidate provider should match');
+        }
+    },
+    {
+        name: 'preGermination_latest_record_only_and_kpi_exclusion',
+        fn: () => {
+            const { getLatestPreGerminationStatus, getHealthKpiResults } = healthScript;
+            // Only the latest (index 0 of DESC-sorted records) is checked
+            assert.strictEqual(getLatestPreGerminationStatus([{ isPreGermination: true }, { isPreGermination: false }]), 'Yes');
+            assert.strictEqual(getLatestPreGerminationStatus([{ isPreGermination: false }, { isPreGermination: true }]), 'No');
+            assert.strictEqual(getLatestPreGerminationStatus([{ isPreGermination: 'true' }]), 'Yes', 'String "true" counts as pre-germination');
+            assert.strictEqual(getLatestPreGerminationStatus([{ provider: 'sentinel2' }]), 'No', 'Missing key means not pre-germination');
+            assert.strictEqual(getLatestPreGerminationStatus([]), '-');
+            assert.strictEqual(getLatestPreGerminationStatus(null), '-');
+
+            const results = [
+                { plotName: 'A', isHarvested: 'No', isPreGermination: 'No' },
+                { plotName: 'B', isHarvested: 'No', isPreGermination: 'Yes' },
+                { plotName: 'C', isHarvested: 'Yes', isPreGermination: 'No' },
+                { plotName: 'D', isHarvested: 'Yes', isPreGermination: 'Yes' },
+                { plotName: 'E', isHarvested: 'No', isPreGermination: '-' }
+            ];
+            assert.deepStrictEqual(getHealthKpiResults(results, false).map(r => r.plotName), ['A', 'E']);
+            assert.deepStrictEqual(getHealthKpiResults(results, true).map(r => r.plotName), ['A', 'C', 'E']);
+            assert.deepStrictEqual(getHealthKpiResults(null, true), []);
         }
     },
     {

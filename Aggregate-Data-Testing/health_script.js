@@ -124,6 +124,26 @@ function getTargetProviderData(res, type) {
  * Helper to get the list of Plot Risk (PR) enabled plots to process for Health.
  * Health analysis should only hit APIs for plots with PR enabled.
  */
+/**
+ * Pre-Germination check: looks ONLY at the latest valid satellite record (records must already be
+ * filtered and sorted DESC). If the latest capture is pre-germination, all older captures are too,
+ * so no other record needs checking. Returns 'Yes' / 'No', or '-' when there are no records.
+ */
+function getLatestPreGerminationStatus(sortedValidRecords) {
+    if (!Array.isArray(sortedValidRecords) || sortedValidRecords.length === 0) return '-';
+    const flag = sortedValidRecords[0]?.isPreGermination;
+    return (flag === true || flag === 'true') ? 'Yes' : 'No';
+}
+
+/**
+ * Results eligible for KPI aggregation: drops harvested plots unless includeHarvested is set,
+ * and always drops plots whose latest satellite record is pre-germination.
+ */
+function getHealthKpiResults(results, includeHarvested) {
+    if (!Array.isArray(results)) return [];
+    return results.filter(r => (includeHarvested || r.isHarvested !== 'Yes') && r.isPreGermination !== 'Yes');
+}
+
 function getPrEnabledPlots() {
     if (typeof window !== 'undefined' && window.verifiedHealthPlots && Array.isArray(window.verifiedHealthPlots)) {
         return window.verifiedHealthPlots;
@@ -373,7 +393,10 @@ async function handleLoadHealthData() {
                         plData.waterDate = plWaterDateVal;
                     }
 
-                    satResult = { planetData, sentinelData, plData };
+                    // 6. Pre-Germination: check only the latest valid record (older ones are implied)
+                    const preGermination = getLatestPreGerminationStatus(validRecords);
+
+                    satResult = { planetData, sentinelData, plData, preGermination };
                 }
             }
 
@@ -455,6 +478,7 @@ async function handleLoadHealthData() {
                 projectId: plot.projectId,
                 isHarvested: isHarvestedToggle ? "Yes" : "No",
                 harvestedDate: formatDate(rawHarvestDate),
+                isPreGermination: satResult?.preGermination || '-',
                 // Satellite fields
                 planetDate: satResult?.planetData ? satResult.planetData.date : '-',
                 planetGreenness: satResult?.planetData ? satResult.planetData.greenness : '-',
@@ -628,7 +652,7 @@ function renderHealthKPIDashboard(results) {
     
     // KPI Charts & Drill-downs (Filtered by toggle)
     const includeHarvested = document.getElementById('health-include-harvested')?.checked || false;
-    const kpiResults = includeHarvested ? results : results.filter(r => r.isHarvested !== 'Yes');
+    const kpiResults = getHealthKpiResults(results, includeHarvested);
 
     renderHealthCategoryKPI('greenness', kpiResults);
     renderHealthCategoryKPI('nitrogen', kpiResults);
@@ -739,7 +763,7 @@ function applyHealthWindowDefaults(configData) {
 function handleHealthApplyFilter(type) {
     if (currentHealthResults) {
         const includeHarvested = document.getElementById('health-include-harvested')?.checked || false;
-        const kpiResults = includeHarvested ? currentHealthResults : currentHealthResults.filter(r => r.isHarvested !== 'Yes');
+        const kpiResults = getHealthKpiResults(currentHealthResults, includeHarvested);
         renderHealthCategoryKPI(type, kpiResults);
     }
 }
@@ -1007,9 +1031,8 @@ function renderHealthSatelliteTable(results) {
     let filteredResults = results;
     if (activeHealthFilter) {
         const includeHarvested = document.getElementById('health-include-harvested')?.checked || false;
-        if (!includeHarvested) {
-            filteredResults = filteredResults.filter(r => r.isHarvested !== 'Yes');
-        }
+        // Align drill-down rows with KPI counts (harvest toggle + pre-germination exclusion)
+        filteredResults = getHealthKpiResults(filteredResults, includeHarvested);
 
         const { type, status } = activeHealthFilter;
         const windowInput = document.getElementById(`health-${type}-window`);
@@ -1110,6 +1133,7 @@ function renderHealthSatelliteTable(results) {
                             ${showGermination ? '<th style="padding: 1rem; border-bottom: 2px solid #06b6d4;">Germination (P / S)</th>' : ''}
                             <th style="padding: 1rem; border-bottom: 2px solid #06b6d4;">Harvested</th>
                             <th style="padding: 1rem; border-bottom: 2px solid #06b6d4;">Harvested Date</th>
+                            <th style="padding: 1rem; border-bottom: 2px solid #06b6d4;">Pre-Germination</th>
                         </tr>
                     </thead>
                     <tbody>
@@ -1239,6 +1263,7 @@ function renderHealthSatelliteTable(results) {
                 ${germinationCellHtml}
                 <td style="padding: 0.75rem; color: ${res.isHarvested === 'Yes' ? '#10b981' : '#f59e0b'}; font-weight: 600;">${res.isHarvested}</td>
                 <td style="padding: 0.75rem; color: var(--text-secondary);">${res.harvestedDate || '-'}</td>
+                <td style="padding: 0.75rem; color: ${res.isPreGermination === 'Yes' ? '#f59e0b' : 'var(--text-secondary)'}; font-weight: 600;">${res.isPreGermination || '-'}</td>
             </tr>
         `;
     });
@@ -2273,6 +2298,8 @@ if (typeof module !== 'undefined') {
         formatGerminationStatus,
         getGerminationColor,
         getPrEnabledPlots,
+        getLatestPreGerminationStatus,
+        getHealthKpiResults,
         resolveUnitId,
         getDynamicFactor,
         getFallbackFactor,
