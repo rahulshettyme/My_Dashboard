@@ -1918,6 +1918,61 @@ app.get('/api/user-aggregate/satellite', (req, res) => {
     satReq.end();
 });
 
+// GET Satellite Data Proxy (Crop Health V2 — plot-risk/v2/satellite)
+app.get('/api/user-aggregate/satellite-v2', (req, res) => {
+    const { environment, sortBy, orderBy, size, caIds } = req.query;
+    const authHeader = req.headers.authorization;
+
+    if (!environment || !caIds) return res.status(400).json({ error: 'Missing environment or caIds' });
+    if (!authHeader) return res.status(401).json({ error: 'Missing authorization' });
+
+    const db = readDb();
+    const apiBaseUrl = resolveEnvUrl(db, environment, 'api');
+    if (!apiBaseUrl) return res.status(400).json({ error: 'Unknown environment' });
+
+    const params = new URLSearchParams();
+    params.append('caIds', caIds);
+    params.append('sortBy', sortBy || 'capturedDateTime');
+    params.append('orderBy', orderBy || 'ASC');
+    params.append('size', size || '1000');
+
+    const fullUrl = `${apiBaseUrl}/services/farm/api/plot-risk/v2/satellite?${params.toString()}`;
+    const urlObj = new URL(fullUrl);
+
+    const options = {
+        hostname: urlObj.hostname,
+        port: 443,
+        path: urlObj.pathname + urlObj.search,
+        method: 'GET',
+        headers: {
+            'Authorization': authHeader,
+            'Accept': 'application/json',
+            'User-Agent': 'Mozilla/5.0'
+        }
+    };
+
+    const satReq = https.request(options, (satRes) => {
+        let data = '';
+        satRes.on('data', chunk => data += chunk);
+        satRes.on('end', () => {
+            if (data.trim().startsWith('<')) return res.status(502).json({ error: 'API returned HTML' });
+            try {
+                const parsedData = JSON.parse(data);
+                if (satRes.statusCode >= 200 && satRes.statusCode < 300) {
+                    res.json(parsedData);
+                } else {
+                    res.status(satRes.statusCode).json(parsedData);
+                }
+            } catch (e) {
+                console.error('[User Aggregate] Satellite V2 Parse Error:', e.message);
+                res.status(500).json({ error: 'Failed to proxy satellite v2 data' });
+            }
+        });
+    });
+    satReq.on('error', e => res.status(500).json({ error: e.message }));
+    satReq.end();
+});
+
 // GET Germination Data Proxy
 app.get('/api/user-aggregate/germination', (req, res) => {
     const { environment, caIds } = req.query;

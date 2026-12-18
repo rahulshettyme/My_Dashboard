@@ -1,0 +1,141 @@
+{
+  "_note": "Subset of the real QA2 / qazone2 plot-risk/satellite response for caId 6008401 (project YPR-wather-enablement-Async). Records copied verbatim; only records irrelevant to the assertions were dropped.",
+  "records": [
+    {
+      "id": "6b2411247fd8d1083eb15d7a",
+      "status": "active",
+      "boundaryId": "29526036008401",
+      "capturedDateTime": "2026-12-17T00:00:00Z",
+      "metrics": {
+        "boundaryMetrics": {
+          "category": "COMPLETE",
+          "cloudCoverage": 0.0,
+          "anomalyPixelsPercentage": 0,
+          "ndvi": 0.5983560681343079,
+          "ndre": 0.41767871379852295
+        },
+        "cloudPrediction": false,
+        "statistics": {
+          "ndvi": { "mean": 0.598, "min": 0.476, "max": 0.7, "std": 0.053 },
+          "ndre": { "mean": 0.418, "min": 0.335, "max": 0.493, "std": 0.037 }
+        },
+        "cropMetrics": [
+          {
+            "cropVigor": { "lowVigor": 0.0, "moderateVigor": 11.43, "normalVigor": 88.57 },
+            "cropVigorArea": { "lowVigor": 0.0, "moderateVigor": 0.05, "normalVigor": 0.389 },
+            "overallCropVigor": "optimal",
+            "cropNutrition": { "severeDeficiency": 0.0, "mildDeficiency": 0.0, "sufficientNutrition": 100.0 },
+            "cropNutritionArea": { "severeDeficiency": 0.0, "mildDeficiency": 0.0, "sufficientNutrition": 0.439 },
+            "overallCropNutrition": "optimal"
+          }
+        ],
+        "errorCodes": {}
+      },
+      "provider": "planet",
+      "isPreGermination": false
+    },
+    {
+      "id": "6b2282f4e19ff1514eac01b1",
+      "status": "active",
+      "boundaryId": "29526036008401",
+      "capturedDateTime": "2026-12-16T00:00:00Z",
+      "metrics": {
+        "boundaryMetrics": {
+          "ndre": 0.324, "ndvi": 0.456, "lswi": 0.13,
+          "cloudCoverage": 0.0, "category": "COMPLETE", "anomalyPixelsPercentage": 0.0
+        },
+        "cloudPrediction": false,
+        "statistics": {
+          "ndre": { "mean": 0.324, "min": 0.234, "max": 0.399, "std": 0.041 },
+          "ndvi": { "mean": 0.456, "min": 0.334, "max": 0.553, "std": 0.06 },
+          "lswi": { "mean": 0.13, "min": 0.036, "max": 0.229, "std": 0.051 }
+        },
+        "cropMetrics": [
+          {
+            "cropVigor": { "lowVigor": 0.0, "moderateVigor": 33.9, "normalVigor": 66.1 },
+            "cropVigorArea": { "lowVigor": 0.0, "moderateVigor": 0.149, "normalVigor": 0.29 },
+            "overallCropVigor": "optimal",
+            "cropNutrition": { "severeDeficiency": 0.0, "mildDeficiency": 13.56, "sufficientNutrition": 86.44 },
+            "cropNutritionArea": { "severeDeficiency": 0.0, "mildDeficiency": 0.059, "sufficientNutrition": 0.379 },
+            "overallCropNutrition": "optimal",
+            "cropWaterStatus": { "severeWaterDeficit": 0.0, "mildWaterDeficit": 5.08, "sufficientWater": 94.92 },
+            "cropWaterStatusArea": { "severeWaterDeficit": 0.0, "mildWaterDeficit": 0.022, "sufficientWater": 0.416 },
+            "overallCropWaterStatus": "optimal"
+          }
+        ],
+        "errorCodes": {}
+      },
+      "provider": "sentinel2",
+      "isPreGermination": false
+    },
+    {
+      "id": "6b216bd8f4f5ef026d6e4a41",
+      "status": "active",
+      "boundaryId": "29526036008401",
+      "capturedDateTime": "2026-12-15T00:00:00Z",
+      "metrics": {
+        "boundaryMetrics": { "category": "COMPLETE", "cloudCoverage": 0.0, "anomalyPixelsPercentage": 0, "ndvi": 0.5277721881866455, "ndre": 0.4052068591117859 },
+        "cloudPrediction": false,
+        "statistics": {
+          "ndvi": { "mean": 0.528, "min": 0.445, "max": 0.604, "std": 0.036 },
+          "ndre": { "mean": 0.405, "min": 0.343, "max": 0.466, "std": 0.029 }
+        },
+        "cropMetrics": [
+          {
+            "cropVigor": { "lowVigor": 0.0, "moderateVigor": 40.54, "normalVigor": 59.46 },
+            "cropVigorArea": { "lowVigor": 0.0, "moderateVigor": 0.178, "normalVigor": 0.261 },
+            "overallCropVigor": "subOptimal",
+            "cropNutrition": { "severeDeficiency": 0.0, "mildDeficiency": 0.0, "sufficientNutrition": 100.0 },
+            "cropNutritionArea": { "severeDeficiency": 0.0, "mildDeficiency": 0.0, "sufficientNutrition": 0.439 },
+            "overallCropNutrition": "optimal"
+          }
+        ],
+        "errorCodes": {}
+      },
+      "provider": "planet",
+      "isPreGermination": false
+    },
+    {
+      "id": "6b2089d3e19ff1514eabfdd9",
+      "status": "active",
+      "boundaryId": "29526036008401",
+      "capturedDateTime": "2026-12-11T00:00:00Z",
+      "metrics": {
+        "boundaryMetrics": { "cloudCoverage": 100.0, "category": "CMK", "cloudCoverageArea": 0.439 },
+        "cloudPrediction": false,
+        "statistics": {},
+        "cropMetrics": [],
+        "errorCodes": { "boundaryMetrics": "cmk" }
+      },
+      "provider": "sentinel2",
+      "isPreGermination": false
+    },
+    {
+      "id": "6b1bf43175ca8aebfce797c9",
+      "status": "active",
+      "boundaryId": "29526036008401",
+      "capturedDateTime": "2026-11-10T00:00:00Z",
+      "metrics": {
+        "boundaryMetrics": { "category": "COMPLETE", "cloudCoverage": 0.0, "anomalyPixelsPercentage": 0, "ndvi": 0.7122011184692383, "ndre": 0.5333994030952454 },
+        "cloudPrediction": false,
+        "statistics": {
+          "ndvi": { "mean": 0.712, "min": 0.588, "max": 0.778, "std": 0.035 },
+          "ndre": { "mean": 0.533, "min": 0.458, "max": 0.595, "std": 0.028 }
+        },
+        "cropMetrics": [
+          {
+            "cropVigor": { "lowVigor": 0.0, "moderateVigor": 0.0, "normalVigor": 100.0 },
+            "cropVigorArea": { "lowVigor": 0.0, "moderateVigor": 0.0, "normalVigor": 0.439 },
+            "overallCropVigor": "optimal",
+            "cropNutrition": { "severeDeficiency": 0.0, "mildDeficiency": 0.0, "sufficientNutrition": 100.0 },
+            "cropNutritionArea": { "severeDeficiency": 0.0, "mildDeficiency": 0.0, "sufficientNutrition": 0.439 },
+            "overallCropNutrition": "optimal"
+          }
+        ],
+        "errorCodes": {}
+      },
+      "provider": "planet",
+      "isPreGermination": true
+    }
+  ]
+}

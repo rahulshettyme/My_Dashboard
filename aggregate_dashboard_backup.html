@@ -448,6 +448,12 @@
                             <option value="cropMetricsV2">Crop Health V2 (Vigor/Nutrition/Water)</option>
                         </select>
                     </label>
+                    <label id="health-load-v2-satellite-wrapper"
+                        style="display: flex; align-items: center; gap: 0.5rem; cursor: pointer; color: var(--text-primary); font-weight: 500; font-size: 0.85rem;"
+                        title="Fetches /plot-risk/v2/satellite, which carries the Crop Vigor / Nutrition / Water Status verdicts. The v1 endpoint still returns the old cropMetrics shape.">
+                        <input type="checkbox" id="health-load-v2-satellite-checkbox">
+                        <span>Load V2 Satellite Data</span>
+                    </label>
                     <label id="health-load-germination-wrapper" class="hidden"
                         style="display: flex; align-items: center; gap: 0.5rem; cursor: pointer; color: var(--text-primary); font-weight: 500; font-size: 0.85rem;">
                         <input type="checkbox" id="health-load-germination-checkbox">

@@ -195,10 +195,25 @@ function applyHealthDisplayMode(mode) {
 
 function handleHealthDisplayModeChange() {
     const sel = document.getElementById('health-display-mode');
-    applyHealthDisplayMode(sel ? sel.value : HEALTH_MODE_LEGACY);
+    const mode = applyHealthDisplayMode(sel ? sel.value : HEALTH_MODE_LEGACY);
     if (typeof updateGerminationCheckboxVisibility === 'function') updateGerminationCheckboxVisibility();
+
+    // V2 verdicts come from a different endpoint, so selecting V2 ticks its loader.
+    const v2Checkbox = document.getElementById('health-load-v2-satellite-checkbox');
+    if (v2Checkbox && mode === HEALTH_MODE_V2 && !v2Checkbox.checked) v2Checkbox.checked = true;
+
     activeHealthFilter = null;
-    if (currentHealthResults) renderHealthKPIDashboard(currentHealthResults);
+    if (currentHealthResults) {
+        renderHealthKPIDashboard(currentHealthResults);
+        // Switching into V2 without v2 data loaded can only render "-"
+        if (mode === HEALTH_MODE_V2 && !currentHealthResults.some(r => r.metricsShape === 'v2')) {
+            const healthStatus = document.getElementById('health-status');
+            if (healthStatus) {
+                healthStatus.textContent = 'Crop Health V2 selected — click "Load Health Data" to fetch V2 satellite data.';
+                healthStatus.style.color = '#f59e0b';
+            }
+        }
+    }
 }
 
 /**
@@ -486,9 +501,22 @@ function decorateOverallHealth(results, mode, germinationLoaded) {
  * Results eligible for KPI aggregation: drops harvested plots unless includeHarvested is set,
  * and always drops plots whose latest satellite record is pre-germination.
  */
-function getHealthKpiResults(results, includeHarvested) {
+function getHealthKpiResults(results, includeHarvested, mode) {
     if (!Array.isArray(results)) return [];
-    return results.filter(r => (includeHarvested || r.isHarvested !== 'Yes') && r.isPreGermination !== 'Yes');
+    return results.filter(r => (includeHarvested || r.isHarvested !== 'Yes') && getPreGerminationForMode(r, mode) !== 'Yes');
+}
+
+/**
+ * Pre-germination comes from whichever satellite feed the active mode reads: the v2
+ * endpoint in Crop Health V2 mode, the v1 endpoint otherwise. Falls back to the v1
+ * value when v2 data was not loaded.
+ */
+function getPreGerminationForMode(res, mode) {
+    if (!res) return '-';
+    if (mode === HEALTH_MODE_V2 && res.isPreGerminationV2 && res.isPreGerminationV2 !== '-') {
+        return res.isPreGerminationV2;
+    }
+    return res.isPreGermination;
 }
 
 function getPrEnabledPlots() {
@@ -496,6 +524,230 @@ function getPrEnabledPlots() {
         return window.verifiedHealthPlots;
     }
     return [];
+}
+
+/**
+ * Pulls every display mode's fields off one satellite record in a single pass:
+ * raw index means, legacy deviations, and the Crop Health V2 verdicts + percentage splits.
+ */
+function extractRecordValues(record) {
+    const stats = record.metrics?.statistics || null;
+    const m = record.metrics?.cropMetrics?.[0] || null;
+    const pick = (obj, key) => (obj && obj[key] !== undefined && obj[key] !== null) ? obj[key] : '-';
+    return {
+        date: record.capturedDateTime,
+        // Raw index means (rawIndex mode)
+        ndvi: stats && stats.ndvi ? stats.ndvi.mean : '-',
+        ndre: stats && stats.ndre ? stats.ndre.mean : '-',
+        lswi: stats && stats.lswi ? stats.lswi.mean : '-',
+        // Historical deviations (legacy mode)
+        greenness: pick(m, 'plotDeviationNDVI'),
+        nitrogen: pick(m, 'plotDeviationNDRE'),
+        waterStress: pick(m, 'plotDeviationLSWI'),
+        // Crop Health V2 verdicts + their percentage splits
+        vigor: pick(m, 'overallCropVigor'),
+        nutrition: pick(m, 'overallCropNutrition'),
+        waterStatus: pick(m, 'overallCropWaterStatus'),
+        vigorPct: m && m.cropVigor ? m.cropVigor : null,
+        nutritionPct: m && m.cropNutrition ? m.cropNutrition : null,
+        waterPct: m && m.cropWaterStatus ? m.cropWaterStatus : null,
+        hasData: !!((stats && stats.ndvi) || m)
+    };
+}
+
+/**
+ * Crop Health V2 selection over a record set. V2 verdicts come from the
+ * `/plot-risk/v2/satellite` endpoint; v1 still returns the OLD cropMetrics shape.
+ * Picks the latest record that actually CARRIES cropMetrics, independently for the
+ * latest Planet record, the latest Sentinel record, the PL record and the
+ * Sentinel-only PL Crop Water Status record, and reports which shape the data is in.
+ */
+function extractV2Selections(records, harvestDateObj, caIdForLog) {
+    const empty = { planetV2: null, sentinelV2: null, plV2: null, plWaterV2: null, plWaterV2Date: '-', metricsShape: 'none', preGerminationV2: '-' };
+    if (!Array.isArray(records) || records.length === 0) return empty;
+
+    const validRecords = records.filter(record => {
+        const boundaryStatus = record.metrics?.errorCodes?.boundaryMetrics;
+        if (boundaryStatus === 'discarded' || boundaryStatus === 'cmk') return false;
+        if (harvestDateObj && record.capturedDateTime) {
+            const d = new Date(record.capturedDateTime);
+            if (!isNaN(d.getTime()) && d.getTime() > harvestDateObj.getTime()) return false;
+        }
+        return true;
+    });
+    if (validRecords.length === 0) return empty;
+
+    validRecords.sort((a, b) => {
+        const tA = new Date(a.capturedDateTime).getTime();
+        const tB = new Date(b.capturedDateTime).getTime();
+        if (tA !== tB) return tB - tA;
+        return (b.provider === 'planet' ? 1 : 0) - (a.provider === 'planet' ? 1 : 0);
+    });
+
+    const getCalendarDay = (dateStr) => {
+        if (!dateStr || dateStr === '-') return '';
+        const d = new Date(dateStr);
+        return isNaN(d.getTime()) ? '' : d.toDateString();
+    };
+
+    const hasMetrics = (r) => !!(r.metrics && r.metrics.cropMetrics && r.metrics.cropMetrics[0]);
+    const metricRecords = validRecords.filter(hasMetrics);
+
+    let planetV2 = null, sentinelV2 = null;
+    for (const record of metricRecords) {
+        if (record.provider === 'planet' && !planetV2) planetV2 = extractRecordValues(record);
+        if ((record.provider === 'sentinel2' || record.provider === 'sentinel') && !sentinelV2) sentinelV2 = extractRecordValues(record);
+        if (planetV2 && sentinelV2) break;
+    }
+
+    let plV2 = null;
+    if (metricRecords.length > 0) {
+        const latestDay = getCalendarDay(metricRecords[0].capturedDateTime);
+        const cands = metricRecords.filter(r => getCalendarDay(r.capturedDateTime) !== latestDay);
+        if (cands.length > 0) {
+            plV2 = extractRecordValues(cands[0]);
+            plV2.provider = cands[0].provider === 'planet' ? 'Planet' : 'Sentinel';
+        }
+    }
+
+    const sentinelMetricRecords = metricRecords.filter(r => r.provider === 'sentinel2' || r.provider === 'sentinel');
+    let plWaterV2 = null, plWaterV2Date = '-';
+    if (sentinelMetricRecords.length > 0) {
+        const latestDay = getCalendarDay(sentinelMetricRecords[0].capturedDateTime);
+        const cands = sentinelMetricRecords.filter(r => getCalendarDay(r.capturedDateTime) !== latestDay);
+        if (cands.length > 0) {
+            plWaterV2 = extractRecordValues(cands[0]);
+            plWaterV2Date = cands[0].capturedDateTime;
+        }
+    }
+
+    // Which cropMetrics shape is this plot's data actually in?
+    let metricsShape = 'none';
+    if (metricRecords.length > 0) {
+        const m0 = metricRecords[0].metrics.cropMetrics[0];
+        const hasV2Keys = ['overallCropVigor', 'overallCropNutrition', 'overallCropWaterStatus']
+            .some(k => m0[k] !== undefined && m0[k] !== null);
+        metricsShape = hasV2Keys ? 'v2' : 'legacy';
+        if (metricsShape === 'legacy') {
+            console.warn(`[Health V2] Plot ${caIdForLog}: cropMetrics present but in the OLD shape (no overallCropVigor/Nutrition/WaterStatus). V2 columns will show "-". Keys found:`, Object.keys(m0));
+        }
+    } else {
+        console.warn(`[Health V2] Plot ${caIdForLog}: ${validRecords.length} valid record(s) but NONE carry metrics.cropMetrics[0]. Latest record metrics keys:`, Object.keys(validRecords[0].metrics || {}));
+    }
+
+    return {
+        planetV2, sentinelV2, plV2, plWaterV2, plWaterV2Date, metricsShape,
+        preGerminationV2: getLatestPreGerminationStatus(validRecords)
+    };
+}
+
+/**
+ * Pure satellite extraction: filters invalid/post-harvest records, sorts DESC, then
+ * resolves the latest Planet/Sentinel records, the PL records, the V2 (cropMetrics)
+ * selections and the pre-germination flag. Exported so it can be regression-tested
+ * against real API payloads without a browser.
+ */
+function extractSatelliteResult(records, harvestDateObj, caIdForLog, v2Records) {
+    if (!Array.isArray(records)) return null;
+    // 1. Filter out invalid/cmk records and post-harvest records
+    const validRecords = records.filter(record => {
+        const boundaryStatus = record.metrics?.errorCodes?.boundaryMetrics;
+        if (boundaryStatus === 'discarded' || boundaryStatus === 'cmk') return false;
+
+        if (harvestDateObj && record.capturedDateTime) {
+            const recordDateObj = new Date(record.capturedDateTime);
+            if (!isNaN(recordDateObj.getTime()) && recordDateObj.getTime() > harvestDateObj.getTime()) {
+                return false;
+            }
+        }
+        return true;
+    });
+
+    // 2. Sort DESC with priority to Planet on tie
+    validRecords.sort((a, b) => {
+        const tA = new Date(a.capturedDateTime).getTime();
+        const tB = new Date(b.capturedDateTime).getTime();
+        if (tA !== tB) {
+            return tB - tA; // DESC
+        }
+        // Planet priority on tie
+        const pA = a.provider === 'planet' ? 1 : 0;
+        const pB = b.provider === 'planet' ? 1 : 0;
+        return pB - pA;
+    });
+
+    // 3. Extract the latest Planet and Sentinel records.
+    // Every mode's fields are pulled in a single pass so switching the
+    // display mode later is a pure re-render with no second API call.
+
+    let planetData = null, sentinelData = null;
+    for (const record of validRecords) {
+        if (record.provider === 'planet' && !planetData) {
+            const v = extractRecordValues(record);
+            if (v.hasData) planetData = v;
+        }
+        if ((record.provider === 'sentinel2' || record.provider === 'sentinel') && !sentinelData) {
+            const v = extractRecordValues(record);
+            if (v.hasData) sentinelData = v;
+        }
+        if (planetData && sentinelData) break;
+    }
+
+    // Helper to get calendar day (e.g. "Mon Aug 10 2026")
+    const getCalendarDay = (dateStr) => {
+        if (!dateStr || dateStr === '-') return '';
+        const d = new Date(dateStr);
+        return isNaN(d.getTime()) ? '' : d.toDateString();
+    };
+
+    // 3b. Crop Health V2 selection. The V2 verdicts live on a DIFFERENT endpoint
+    // (/plot-risk/v2/satellite); v1 still returns the old cropMetrics shape. When the
+    // caller supplies v2Records we read those, otherwise we fall back to this record set.
+    const v2 = extractV2Selections(Array.isArray(v2Records) ? v2Records : records, harvestDateObj, caIdForLog);
+    const planetV2 = v2.planetV2, sentinelV2 = v2.sentinelV2, plV2 = v2.plV2;
+    const plWaterV2 = v2.plWaterV2, plWaterV2Date = v2.plWaterV2Date;
+    const metricsShape = v2.metricsShape, preGerminationV2 = v2.preGerminationV2;
+
+    // 4. Extract the PL record (for Greenness & Nitrogen)
+    // Must be strictly from a previous calendar day than the overall latest record (validRecords[0])
+    let plData = null;
+    if (validRecords.length > 0) {
+        const latestDay = getCalendarDay(validRecords[0].capturedDateTime);
+        const plCandidates = validRecords.filter(r => getCalendarDay(r.capturedDateTime) !== latestDay);
+        
+        if (plCandidates.length > 0) {
+            const rec = plCandidates[0];
+            plData = extractRecordValues(rec);
+            plData.provider = rec.provider === 'planet' ? 'Planet' : 'Sentinel';
+        }
+    }
+
+    // 5. Extract PL Water Stress from a previous Sentinel capture day (since LSWI is Sentinel-only)
+    // Must be strictly from a previous calendar day than the latest Sentinel record (sentinelRecords[0])
+    const sentinelRecords = validRecords.filter(r => r.provider === 'sentinel2' || r.provider === 'sentinel');
+    let plWater = null;
+    let plWaterDateVal = '-';
+    if (sentinelRecords.length > 0) {
+        const latestSentinelDay = getCalendarDay(sentinelRecords[0].capturedDateTime);
+        const plSentinelCandidates = sentinelRecords.filter(r => getCalendarDay(r.capturedDateTime) !== latestSentinelDay);
+
+        if (plSentinelCandidates.length > 0) {
+            const secSentinel = plSentinelCandidates[0];
+            plWaterDateVal = secSentinel.capturedDateTime;
+            plWater = extractRecordValues(secSentinel);
+        }
+    }
+    if (plData) {
+        plData.waterStress = plWater ? plWater.waterStress : '-';
+        plData.lswi = plWater ? plWater.lswi : '-';
+        plData.waterStatus = plWater ? plWater.waterStatus : '-';
+        plData.waterDate = plWaterDateVal;
+    }
+
+    // 6. Pre-Germination: check only the latest valid record (older ones are implied)
+    const preGermination = getLatestPreGerminationStatus(validRecords);
+
+    return { planetData, sentinelData, plData, preGermination, planetV2, sentinelV2, plV2, plWaterV2, plWaterV2Date, metricsShape, preGerminationV2 };
 }
 
 /**
@@ -557,6 +809,22 @@ async function handleLoadHealthData() {
             const loadGermCheckbox = document.getElementById('health-load-germination-checkbox');
             const shouldLoadGerm = getHealthDisplayMode() !== HEALTH_MODE_RAW && loadGermCheckbox && loadGermCheckbox.checked;
 
+            // Crop Health V2 verdicts live on a different endpoint (plot-risk/v2/satellite).
+            // Fetched alongside v1 when requested, so switching display mode stays a re-render.
+            const loadV2Checkbox = document.getElementById('health-load-v2-satellite-checkbox');
+            const shouldLoadV2 = !!(loadV2Checkbox && loadV2Checkbox.checked);
+            const satV2Url = isProxy
+                ? `${satBase}/api/user-aggregate/satellite-v2?environment=${encodeURIComponent(currentEnvironment)}&sortBy=capturedDateTime&orderBy=ASC&size=1000&caIds=${plot.caId}`
+                : `${satBase}/services/farm/api/plot-risk/v2/satellite?sortBy=capturedDateTime&orderBy=ASC&size=1000&caIds=${plot.caId}`;
+
+            let satV2Records = null;
+            const satV2Promise = shouldLoadV2
+                ? fetch(satV2Url, { headers: { 'Authorization': `Bearer ${authToken}`, 'ngrok-skip-browser-warning': 'true' } })
+                    .then(r => (r.ok && r.status !== 204) ? r.json() : null)
+                    .then(j => { satV2Records = (j && j.records) ? j.records : null; })
+                    .catch(e => { console.error(`[Health V2] Plot ${plot.caId}: v2 satellite fetch failed`, e); })
+                : Promise.resolve();
+
             let sResp, satResp, gResp;
             let gData = { records: [] };
 
@@ -596,167 +864,17 @@ async function handleLoadHealthData() {
             }
 
             // Handle Satellite
+            await satV2Promise;
+
             let satResult = null;
             if (satResp.ok) {
                 const result = await satResp.json();
                 if (result && result.records) {
-                    // 1. Filter out invalid/cmk records and post-harvest records
-                    const validRecords = result.records.filter(record => {
-                        const boundaryStatus = record.metrics?.errorCodes?.boundaryMetrics;
-                        if (boundaryStatus === 'discarded' || boundaryStatus === 'cmk') return false;
-
-                        if (harvestDateObj && record.capturedDateTime) {
-                            const recordDateObj = new Date(record.capturedDateTime);
-                            if (!isNaN(recordDateObj.getTime()) && recordDateObj.getTime() > harvestDateObj.getTime()) {
-                                return false;
-                            }
-                        }
-                        return true;
-                    });
-
-                    // 2. Sort DESC with priority to Planet on tie
-                    validRecords.sort((a, b) => {
-                        const tA = new Date(a.capturedDateTime).getTime();
-                        const tB = new Date(b.capturedDateTime).getTime();
-                        if (tA !== tB) {
-                            return tB - tA; // DESC
-                        }
-                        // Planet priority on tie
-                        const pA = a.provider === 'planet' ? 1 : 0;
-                        const pB = b.provider === 'planet' ? 1 : 0;
-                        return pB - pA;
-                    });
-
-                    // 3. Extract the latest Planet and Sentinel records.
-                    // Every mode's fields are pulled in a single pass so switching the
-                    // display mode later is a pure re-render with no second API call.
-                    const extractRecordValues = (record) => {
-                        const stats = record.metrics?.statistics || null;
-                        const m = record.metrics?.cropMetrics?.[0] || null;
-                        const pick = (obj, key) => (obj && obj[key] !== undefined && obj[key] !== null) ? obj[key] : '-';
-                        return {
-                            date: record.capturedDateTime,
-                            // Raw index means (rawIndex mode)
-                            ndvi: stats && stats.ndvi ? stats.ndvi.mean : '-',
-                            ndre: stats && stats.ndre ? stats.ndre.mean : '-',
-                            lswi: stats && stats.lswi ? stats.lswi.mean : '-',
-                            // Historical deviations (legacy mode)
-                            greenness: pick(m, 'plotDeviationNDVI'),
-                            nitrogen: pick(m, 'plotDeviationNDRE'),
-                            waterStress: pick(m, 'plotDeviationLSWI'),
-                            // Crop Health V2 verdicts + their percentage splits
-                            vigor: pick(m, 'overallCropVigor'),
-                            nutrition: pick(m, 'overallCropNutrition'),
-                            waterStatus: pick(m, 'overallCropWaterStatus'),
-                            vigorPct: m && m.cropVigor ? m.cropVigor : null,
-                            nutritionPct: m && m.cropNutrition ? m.cropNutrition : null,
-                            waterPct: m && m.cropWaterStatus ? m.cropWaterStatus : null,
-                            hasData: !!((stats && stats.ndvi) || m)
-                        };
-                    };
-
-                    let planetData = null, sentinelData = null;
-                    for (const record of validRecords) {
-                        if (record.provider === 'planet' && !planetData) {
-                            const v = extractRecordValues(record);
-                            if (v.hasData) planetData = v;
-                        }
-                        if ((record.provider === 'sentinel2' || record.provider === 'sentinel') && !sentinelData) {
-                            const v = extractRecordValues(record);
-                            if (v.hasData) sentinelData = v;
-                        }
-                        if (planetData && sentinelData) break;
-                    }
-
-                    // Helper to get calendar day (e.g. "Mon Aug 10 2026")
-                    const getCalendarDay = (dateStr) => {
-                        if (!dateStr || dateStr === '-') return '';
-                        const d = new Date(dateStr);
-                        return isNaN(d.getTime()) ? '' : d.toDateString();
-                    };
-
-                    // 3b. Crop Health V2 selection: pick the latest record that actually
-                    // CARRIES cropMetrics. The newest capture can have `statistics` but no
-                    // cropMetrics, in which case V2 must fall back to the newest capture
-                    // that has them instead of reporting "-". Legacy/rawIndex selection
-                    // above is deliberately left untouched.
-                    const hasMetrics = (r) => !!(r.metrics && r.metrics.cropMetrics && r.metrics.cropMetrics[0]);
-                    const metricRecords = validRecords.filter(hasMetrics);
-
-                    let planetV2 = null, sentinelV2 = null;
-                    for (const record of metricRecords) {
-                        if (record.provider === 'planet' && !planetV2) planetV2 = extractRecordValues(record);
-                        if ((record.provider === 'sentinel2' || record.provider === 'sentinel') && !sentinelV2) sentinelV2 = extractRecordValues(record);
-                        if (planetV2 && sentinelV2) break;
-                    }
-
-                    let plV2 = null;
-                    if (metricRecords.length > 0) {
-                        const latestMetricDay = getCalendarDay(metricRecords[0].capturedDateTime);
-                        const plMetricCandidates = metricRecords.filter(r => getCalendarDay(r.capturedDateTime) !== latestMetricDay);
-                        if (plMetricCandidates.length > 0) {
-                            plV2 = extractRecordValues(plMetricCandidates[0]);
-                            plV2.provider = plMetricCandidates[0].provider === 'planet' ? 'Planet' : 'Sentinel';
-                        }
-                    }
-
-                    // PL Crop Water Status is Sentinel-only, same as PL LSWI
-                    const sentinelMetricRecords = metricRecords.filter(r => r.provider === 'sentinel2' || r.provider === 'sentinel');
-                    let plWaterV2 = null, plWaterV2Date = '-';
-                    if (sentinelMetricRecords.length > 0) {
-                        const latestDay = getCalendarDay(sentinelMetricRecords[0].capturedDateTime);
-                        const cands = sentinelMetricRecords.filter(r => getCalendarDay(r.capturedDateTime) !== latestDay);
-                        if (cands.length > 0) {
-                            plWaterV2 = extractRecordValues(cands[0]);
-                            plWaterV2Date = cands[0].capturedDateTime;
-                        }
-                    }
-
-                    if (validRecords.length > 0 && metricRecords.length === 0) {
-                        console.warn(`[Health V2] Plot ${plot.caId}: ${validRecords.length} valid satellite record(s) but NONE carry metrics.cropMetrics[0] — Crop Vigor/Nutrition/Water Status will show "-". Latest record keys:`, Object.keys(validRecords[0].metrics || {}));
-                    }
-
-                    // 4. Extract the PL record (for Greenness & Nitrogen)
-                    // Must be strictly from a previous calendar day than the overall latest record (validRecords[0])
-                    let plData = null;
-                    if (validRecords.length > 0) {
-                        const latestDay = getCalendarDay(validRecords[0].capturedDateTime);
-                        const plCandidates = validRecords.filter(r => getCalendarDay(r.capturedDateTime) !== latestDay);
-                        
-                        if (plCandidates.length > 0) {
-                            const rec = plCandidates[0];
-                            plData = extractRecordValues(rec);
-                            plData.provider = rec.provider === 'planet' ? 'Planet' : 'Sentinel';
-                        }
-                    }
-
-                    // 5. Extract PL Water Stress from a previous Sentinel capture day (since LSWI is Sentinel-only)
-                    // Must be strictly from a previous calendar day than the latest Sentinel record (sentinelRecords[0])
-                    const sentinelRecords = validRecords.filter(r => r.provider === 'sentinel2' || r.provider === 'sentinel');
-                    let plWater = null;
-                    let plWaterDateVal = '-';
-                    if (sentinelRecords.length > 0) {
-                        const latestSentinelDay = getCalendarDay(sentinelRecords[0].capturedDateTime);
-                        const plSentinelCandidates = sentinelRecords.filter(r => getCalendarDay(r.capturedDateTime) !== latestSentinelDay);
-
-                        if (plSentinelCandidates.length > 0) {
-                            const secSentinel = plSentinelCandidates[0];
-                            plWaterDateVal = secSentinel.capturedDateTime;
-                            plWater = extractRecordValues(secSentinel);
-                        }
-                    }
-                    if (plData) {
-                        plData.waterStress = plWater ? plWater.waterStress : '-';
-                        plData.lswi = plWater ? plWater.lswi : '-';
-                        plData.waterStatus = plWater ? plWater.waterStatus : '-';
-                        plData.waterDate = plWaterDateVal;
-                    }
-
-                    // 6. Pre-Germination: check only the latest valid record (older ones are implied)
-                    const preGermination = getLatestPreGerminationStatus(validRecords);
-
-                    satResult = { planetData, sentinelData, plData, preGermination, planetV2, sentinelV2, plV2, plWaterV2, plWaterV2Date };
+                    satResult = extractSatelliteResult(result.records, harvestDateObj, plot.caId, satV2Records);
                 }
+            } else if (satV2Records) {
+                // v1 failed but v2 came back — still render the V2 columns
+                satResult = extractSatelliteResult(satV2Records, harvestDateObj, plot.caId, satV2Records);
             }
 
             // Handle Germination records
@@ -854,6 +972,8 @@ async function handleLoadHealthData() {
                 isHarvested: isHarvestedToggle ? "Yes" : "No",
                 harvestedDate: formatDate(rawHarvestDate),
                 isPreGermination: satResult?.preGermination || '-',
+                metricsShape: satResult?.metricsShape || 'none',
+                isPreGerminationV2: satResult?.preGerminationV2 || '-',
                 // --- Satellite: latest Planet ---
                 planetDate: pd ? pd.date : '-',
                 planetGreenness: pd ? pd.greenness : '-',
@@ -940,7 +1060,14 @@ async function handleLoadHealthData() {
         if (healthEmptyState) healthEmptyState.classList.add('hidden');
 
         if (healthStatus) {
-            healthStatus.textContent = `Health Analysis Complete. ${healthResults.length} plots processed.`;
+            let msg = `Health Analysis Complete. ${healthResults.length} plots processed.`;
+            if (getHealthDisplayMode() === HEALTH_MODE_V2) {
+                const legacyShape = healthResults.filter(r => r.metricsShape === 'legacy').length;
+                const noneShape = healthResults.filter(r => r.metricsShape === 'none').length;
+                if (legacyShape > 0) msg += ` ⚠ ${legacyShape} plot(s) still return the OLD cropMetrics shape — their V2 columns show "-".`;
+                if (noneShape > 0) msg += ` ⚠ ${noneShape} plot(s) have no cropMetrics at all.`;
+            }
+            healthStatus.textContent = msg;
             healthStatus.style.color = "var(--primary-color)";
         }
     } finally {
@@ -1076,7 +1203,7 @@ function renderHealthKPIDashboard(results) {
 
     // KPI Charts & Drill-downs (Filtered by toggle)
     const includeHarvested = document.getElementById('health-include-harvested')?.checked || false;
-    const kpiResults = getHealthKpiResults(results, includeHarvested);
+    const kpiResults = getHealthKpiResults(results, includeHarvested, mode);
 
     // Overall Crop Health card (V2 mode only)
     const overallCard = document.getElementById('health-overall-card');
@@ -1197,7 +1324,7 @@ function handleHealthApplyFilter(type) {
         decorateOverallHealth(currentHealthResults, mode, !!showGermination);
 
         const includeHarvested = document.getElementById('health-include-harvested')?.checked || false;
-        const kpiResults = getHealthKpiResults(currentHealthResults, includeHarvested);
+        const kpiResults = getHealthKpiResults(currentHealthResults, includeHarvested, mode);
         renderHealthCategoryKPI(type, kpiResults);
 
         // Germination feeds the Overall roll-up while its window is open, so keep it in step
@@ -1484,7 +1611,7 @@ function renderHealthSatelliteTable(results) {
     if (activeHealthFilter) {
         const includeHarvested = document.getElementById('health-include-harvested')?.checked || false;
         // Align drill-down rows with KPI counts (harvest toggle + pre-germination exclusion)
-        filteredResults = getHealthKpiResults(filteredResults, includeHarvested);
+        filteredResults = getHealthKpiResults(filteredResults, includeHarvested, mode);
 
         const { type, status } = activeHealthFilter;
         const windowInput = document.getElementById(`health-${type}-window`);
@@ -1729,7 +1856,7 @@ function renderHealthSatelliteTable(results) {
                 ${germWindowCellHtml}
                 <td style="padding: 0.75rem; color: ${res.isHarvested === 'Yes' ? '#10b981' : '#f59e0b'}; font-weight: 600;">${res.isHarvested}</td>
                 <td style="padding: 0.75rem; color: var(--text-secondary);">${res.harvestedDate || '-'}</td>
-                <td style="padding: 0.75rem; color: ${res.isPreGermination === 'Yes' ? '#f59e0b' : 'var(--text-secondary)'}; font-weight: 600;">${res.isPreGermination || '-'}</td>
+                <td style="padding: 0.75rem; color: ${getPreGerminationForMode(res, mode) === 'Yes' ? '#f59e0b' : 'var(--text-secondary)'}; font-weight: 600;">${getPreGerminationForMode(res, mode) || '-'}</td>
             </tr>
         `;
     });
@@ -2766,6 +2893,10 @@ if (typeof module !== 'undefined') {
         getPrEnabledPlots,
         getLatestPreGerminationStatus,
         getHealthKpiResults,
+        getPreGerminationForMode,
+        extractSatelliteResult,
+        extractV2Selections,
+        extractRecordValues,
         resolveHealthDisplayMode,
         getHealthDisplayMode,
         applyHealthDisplayMode,

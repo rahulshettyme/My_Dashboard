@@ -1,11 +1,12 @@
 const assert = require('assert');
 const healthScript = require('./health_script.js');
+const satelliteFixture = require('./fixtures/satellite_6008401.json');
 const { selectYieldPredictionParameters, extractGrowthStageData } = require('../server.js');
 
 // Ratchets forward to tests.length after every task — represents "tests that existed
 // before the CURRENT task's changes", not a fixed historical constant. If this is not
 // bumped, "new" count keeps counting tests added in past sessions as if they were new.
-const baselineCount = 53;
+const baselineCount = 57;
 
 const tests = [
     {
@@ -2261,6 +2262,117 @@ const tests = [
             assert.strictEqual(healthScript.getHealthValueField('greenness', 'legacy').sDate, 'sentinelDate');
             assert.strictEqual(healthScript.getHealthValueField('water', 'cropMetricsV2').plDate, 'plWaterStatusDate');
             assert.strictEqual(healthScript.getHealthValueField('water', 'legacy').plDate, 'plWaterDate');
+        }
+    },
+    {
+        name: 'extractSatelliteResult against the REAL QA2 payload (caId 6008401)',
+        fn: () => {
+            const r = healthScript.extractSatelliteResult(satelliteFixture.records, null, '6008401');
+
+            assert.strictEqual(r.metricsShape, 'v2', 'This plot returns the new cropMetrics shape');
+
+            // Latest Planet capture carrying cropMetrics is 17-Dec
+            assert.strictEqual(r.planetV2.date, '2026-12-17T00:00:00Z');
+            assert.strictEqual(r.planetV2.vigor, 'optimal');
+            assert.strictEqual(r.planetV2.nutrition, 'optimal');
+            assert.strictEqual(r.planetV2.waterStatus, '-', 'Planet carries no cropWaterStatus');
+            assert.deepStrictEqual(r.planetV2.vigorPct, { lowVigor: 0.0, moderateVigor: 11.43, normalVigor: 88.57 });
+
+            // Latest Sentinel capture carrying cropMetrics is 16-Dec (11-Dec is CMK and filtered out)
+            assert.strictEqual(r.sentinelV2.date, '2026-12-16T00:00:00Z');
+            assert.strictEqual(r.sentinelV2.waterStatus, 'optimal');
+            assert.strictEqual(r.preGermination, 'No', 'Latest record is not pre-germination');
+
+            // Rendered end-to-end, as the base table does
+            const res = {
+                planetV2Date: r.planetV2.date, planetVigor: r.planetV2.vigor, planetNutrition: r.planetV2.nutrition,
+                sentinelV2Date: r.sentinelV2.date, sentinelVigor: r.sentinelV2.vigor,
+                sentinelNutrition: r.sentinelV2.nutrition, sentinelWaterStatus: r.sentinelV2.waterStatus,
+                inGerminationWindow: '-'
+            };
+            assert.strictEqual(healthScript.getHealthMetricForPlot(res, 'greenness', 'cropMetricsV2').status, 'Optimal');
+            assert.strictEqual(healthScript.getHealthMetricForPlot(res, 'nitrogen', 'cropMetricsV2').status, 'Optimal');
+            assert.strictEqual(healthScript.getHealthMetricForPlot(res, 'water', 'cropMetricsV2').status, 'Optimal');
+            assert.strictEqual(healthScript.resolveOverallHealthForPlot(res, 'cropMetricsV2', false).status, 'Normal',
+                'Matches the app plot-summary for this plot: stressStatus NORMAL');
+        }
+    },
+    {
+        name: 'extractSatelliteResult flags OLD-shape cropMetrics instead of silently showing "-"',
+        fn: () => {
+            const oldShape = [
+                { capturedDateTime: '2026-12-17T00:00:00Z', provider: 'planet', isPreGermination: false,
+                  metrics: { statistics: { ndvi: { mean: 0.59 }, ndre: { mean: 0.41 } },
+                             cropMetrics: [{ plotDeviationNDVI: 'normal', plotDeviationNDRE: 'normal' }], errorCodes: {} } }
+            ];
+            const r = healthScript.extractSatelliteResult(oldShape, null, 'OLD');
+            assert.strictEqual(r.metricsShape, 'legacy', 'Old-shape cropMetrics must be reported, not treated as V2');
+            assert.strictEqual(r.planetV2.date, '2026-12-17T00:00:00Z', 'The capture date is still valid...');
+            assert.strictEqual(r.planetV2.vigor, '-', '...but there is no V2 verdict to show');
+            assert.strictEqual(r.planetV2.greenness, 'normal', 'Legacy mode still reads this plot fine');
+
+            const none = healthScript.extractSatelliteResult(
+                [{ capturedDateTime: '2026-12-17T00:00:00Z', provider: 'planet',
+                   metrics: { statistics: { ndvi: { mean: 0.59 } }, cropMetrics: [], errorCodes: {} } }], null, 'NONE');
+            assert.strictEqual(none.metricsShape, 'none');
+
+            // CMK records are filtered before any of this
+            const cmk = healthScript.extractSatelliteResult(
+                [{ capturedDateTime: '2026-12-17T00:00:00Z', provider: 'planet',
+                   metrics: { statistics: {}, cropMetrics: [], errorCodes: { boundaryMetrics: 'cmk' } } }], null, 'CMK');
+            assert.strictEqual(cmk.planetData, null, 'CMK records are discarded');
+            assert.strictEqual(cmk.preGermination, '-');
+        }
+    },
+    {
+        name: 'extractSatelliteResult reads V2 verdicts from the separate v2 record set',
+        fn: () => {
+            // v1 feed: old cropMetrics shape only (what /plot-risk/satellite returns)
+            const v1 = [{
+                capturedDateTime: '2026-12-17T00:00:00Z', provider: 'planet', isPreGermination: false,
+                metrics: { statistics: { ndvi: { mean: 0.59 }, ndre: { mean: 0.41 } },
+                           cropMetrics: [{ plotDeviationNDVI: 'normal', plotDeviationNDRE: 'normal' }], errorCodes: {} }
+            }];
+            // v2 feed: the real payload from /plot-risk/v2/satellite
+            const v2 = satelliteFixture.records;
+
+            const r = healthScript.extractSatelliteResult(v1, null, 'MIX', v2);
+
+            assert.strictEqual(r.metricsShape, 'v2', 'Shape is judged on the v2 feed, not v1');
+            assert.strictEqual(r.planetV2.vigor, 'optimal', 'V2 verdicts come from the v2 feed');
+            assert.strictEqual(r.sentinelV2.waterStatus, 'optimal');
+            assert.strictEqual(r.planetData.greenness, 'normal', 'Legacy values still come from the v1 feed');
+            assert.strictEqual(r.planetData.ndvi, 0.59, 'Raw index values still come from the v1 feed');
+
+            // Without a v2 feed the same v1 records fall back to themselves and report 'legacy'
+            const noV2 = healthScript.extractSatelliteResult(v1, null, 'MIX');
+            assert.strictEqual(noV2.metricsShape, 'legacy');
+            assert.strictEqual(noV2.planetV2.vigor, '-');
+        }
+    },
+    {
+        name: 'getPreGerminationForMode (follows the feed the active mode reads)',
+        fn: () => {
+            const f = healthScript.getPreGerminationForMode;
+            assert.strictEqual(f({ isPreGermination: 'No', isPreGerminationV2: 'Yes' }, 'cropMetricsV2'), 'Yes',
+                'V2 mode uses the v2 feed flag');
+            assert.strictEqual(f({ isPreGermination: 'No', isPreGerminationV2: 'Yes' }, 'legacy'), 'No',
+                'Legacy mode keeps the v1 feed flag');
+            assert.strictEqual(f({ isPreGermination: 'Yes', isPreGerminationV2: '-' }, 'cropMetricsV2'), 'Yes',
+                'Falls back to v1 when v2 data was not loaded');
+            assert.strictEqual(f(null, 'cropMetricsV2'), '-');
+
+            // KPI filtering honours the mode-specific flag
+            const rows = [
+                { plotName: 'A', isHarvested: 'No', isPreGermination: 'No', isPreGerminationV2: 'Yes' },
+                { plotName: 'B', isHarvested: 'No', isPreGermination: 'No', isPreGerminationV2: 'No' }
+            ];
+            assert.deepStrictEqual(
+                healthScript.getHealthKpiResults(rows, false, 'cropMetricsV2').map(r => r.plotName), ['B'],
+                'V2 mode drops the plot flagged pre-germination on the v2 feed');
+            assert.deepStrictEqual(
+                healthScript.getHealthKpiResults(rows, false, 'legacy').map(r => r.plotName), ['A', 'B'],
+                'Legacy mode is unaffected');
         }
     }
 ];
