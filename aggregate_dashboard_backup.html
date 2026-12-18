@@ -438,6 +438,16 @@
                 <div style="display: flex; gap: 1rem; align-items: center;">
                     <span id="health-status"
                         style="font-size: 0.85rem; font-weight: 600; color: #06b6d4; margin-right: 0.5rem;"></span>
+                    <label
+                        style="display: flex; align-items: center; gap: 0.4rem; color: var(--text-primary); font-weight: 500; font-size: 0.85rem;">
+                        <span>Mode</span>
+                        <select id="health-display-mode" onchange="handleHealthDisplayModeChange()"
+                            style="padding: 0.4rem 0.5rem; font-size: 0.8rem; border-radius: 6px; border: 1px solid var(--border-color); background: rgba(0,0,0,0.2); color: var(--text-primary); cursor: pointer;">
+                            <option value="legacy">Legacy (Deviation)</option>
+                            <option value="rawIndex">Raw Index (NDVI/NDRE/LSWI)</option>
+                            <option value="cropMetricsV2">Crop Health V2 (Vigor/Nutrition/Water)</option>
+                        </select>
+                    </label>
                     <label id="health-load-germination-wrapper" class="hidden"
                         style="display: flex; align-items: center; gap: 0.5rem; cursor: pointer; color: var(--text-primary); font-weight: 500; font-size: 0.85rem;">
                         <input type="checkbox" id="health-load-germination-checkbox">
@@ -496,6 +506,49 @@
                             onchange="handleHealthToggleChange()">
                         <span style="color: var(--text-primary); font-weight: 500;">Show Provider Preference</span>
                     </label>
+                </div>
+
+                <!-- Overall Crop Health (Crop Health V2 mode only) -->
+                <div id="health-overall-card" class="metric-card hidden"
+                    style="padding: 1.25rem; margin-bottom: 1.5rem; border-left: 4px solid #06b6d4;">
+                    <div
+                        style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.75rem;">
+                        <h3 id="health-overall-title-text"
+                            style="margin: 0; color: #06b6d4; font-weight: 700; font-size: 1.1rem;">
+                            <i class="fas fa-heart-pulse"></i> Overall Crop Health
+                        </h3>
+                        <div id="health-overall-analyzed"
+                            style="font-size: 0.85rem; color: var(--text-secondary); font-weight: 600; background: rgba(6, 182, 212, 0.05); padding: 0.4rem 0.6rem; border-radius: 4px;">
+                            Plots Analyzed (Covered): 0
+                        </div>
+                    </div>
+                    <div
+                        style="margin-bottom: 1rem; padding: 0.5rem; background: rgba(99, 102, 241, 0.03); border: 1px solid rgba(99, 102, 241, 0.15); border-radius: 6px;">
+                        <div style="display: flex; align-items: center; justify-content: space-between; gap: 0.5rem;">
+                            <span style="font-size: 0.8rem; color: var(--text-secondary); font-weight: 500;">Analysis
+                                Window (Days)</span>
+                            <div style="display: flex; gap: 0.25rem; align-items: center;">
+                                <input type="number" id="health-overall-window" value="15" min="1"
+                                    style="width: 55px; padding: 0.25rem; font-size: 0.8rem; border-radius: 4px; border: 1px solid var(--border-color); background: rgba(0,0,0,0.2); color: var(--text-primary); text-align: center;">
+                                <button onclick="handleHealthApplyFilter('overall')"
+                                    style="padding: 0.25rem 0.5rem; font-size: 0.75rem; border-radius: 4px; background: #06b6d4; border: none; color: white; cursor: pointer; font-weight: 600;">Apply
+                                    Filter</button>
+                            </div>
+                        </div>
+                        <div id="health-overall-date-window"
+                            style="font-size: 0.72rem; color: var(--text-secondary); margin-top: 0.35rem; font-style: italic; display: flex; align-items: center; gap: 0.25rem;">
+                            <i class="far fa-calendar-alt"></i> Date Window: Calculating...
+                        </div>
+                    </div>
+                    <div style="display: grid; grid-template-columns: 220px 1fr; gap: 1.5rem; align-items: center;">
+                        <div style="height: 190px; position: relative;">
+                            <canvas id="health-overall-pie"></canvas>
+                        </div>
+                        <div id="health-overall-table"></div>
+                    </div>
+                    <p id="health-overall-insight"
+                        style="margin-top: 1rem; font-size: 0.85rem; color: var(--text-secondary); line-height: 1.4; border-top: 1px solid var(--border-color); padding-top: 0.75rem;">
+                    </p>
                 </div>
 
                 <!-- KPI Analysis Grid (Greenness, Nitrogen, Water Stress) -->

@@ -5,7 +5,7 @@ const { selectYieldPredictionParameters, extractGrowthStageData } = require('../
 // Ratchets forward to tests.length after every task — represents "tests that existed
 // before the CURRENT task's changes", not a fixed historical constant. If this is not
 // bumped, "new" count keeps counting tests added in past sessions as if they were new.
-const baselineCount = 42;
+const baselineCount = 53;
 
 const tests = [
     {
@@ -2003,6 +2003,264 @@ const tests = [
             assert.strictEqual(text('agg-plots-count'), '1');
             assert.strictEqual(text('agg-ai-harvest-min'), '8');
             assert.strictEqual(context.aggUsingAllPlotsFallback, false);
+        }
+    },
+    {
+        name: 'formatCropMetricStatus (V2 verdict mapping)',
+        fn: () => {
+            const f = healthScript.formatCropMetricStatus;
+            assert.strictEqual(f('optimal'), 'Optimal');
+            assert.strictEqual(f('subOptimal'), 'Sub-Optimal', 'camelCase subOptimal maps to Sub-Optimal');
+            assert.strictEqual(f('SUB_OPTIMAL'), 'Sub-Optimal', 'separator/case insensitive');
+            assert.strictEqual(f('critical'), 'Critical');
+            assert.strictEqual(f('Optimal'), 'Optimal');
+            assert.strictEqual(f('-'), '-');
+            assert.strictEqual(f(null), '-');
+            assert.strictEqual(f(undefined), '-');
+            assert.strictEqual(f('somethingElse'), '-', 'Unknown verdicts are not silently bucketed');
+        }
+    },
+    {
+        name: 'getOverallHealthStatus (roll-up precedence)',
+        fn: () => {
+            const g = healthScript.getOverallHealthStatus;
+            assert.strictEqual(g(['optimal', 'optimal', 'optimal']), 'Normal');
+            assert.strictEqual(g(['optimal', 'subOptimal', 'optimal']), 'Moderate Stress');
+            assert.strictEqual(g(['subOptimal', 'critical', 'optimal']), 'High Stress', 'Any critical wins over sub-optimal');
+            assert.strictEqual(g(['critical']), 'High Stress');
+            assert.strictEqual(g(['-', '-', '-']), '-', 'No usable contributor -> No Data');
+            assert.strictEqual(g([]), '-');
+            assert.strictEqual(g(null), '-');
+            assert.strictEqual(g(['optimal', '-']), 'Normal', 'Missing contributors are ignored, not treated as stress');
+        }
+    },
+    {
+        name: 'germinationToMetricStatus (germination mapped onto the V2 scale)',
+        fn: () => {
+            const m = healthScript.germinationToMetricStatus;
+            assert.strictEqual(m('good'), 'Optimal');
+            assert.strictEqual(m('moderate'), 'Sub-Optimal');
+            assert.strictEqual(m('needsAttention'), 'Critical');
+            assert.strictEqual(m('-'), '-');
+            assert.strictEqual(healthScript.getOverallHealthStatus([m('needsAttention')]), 'High Stress');
+            assert.strictEqual(healthScript.getOverallHealthStatus([m('moderate')]), 'Moderate Stress');
+            assert.strictEqual(healthScript.getOverallHealthStatus([m('good')]), 'Normal');
+        }
+    },
+    {
+        name: 'resolveGerminationWindow (latest Planet record only)',
+        fn: () => {
+            const records = [
+                { provider: 'sentinel2', date: '2026-11-28T00:00:00Z', analysisWindow: { window_start: '2026-11-28T00:00:00Z', window_end: '2026-12-08T00:00:00Z' } },
+                { provider: 'planet', date: '2026-12-08T00:00:00Z', analysisWindow: { window_start: '2026-11-28T00:00:00Z', window_end: '2026-12-11T00:00:00Z' } },
+                { provider: 'planet', date: '2026-12-01T00:00:00Z', analysisWindow: { window_start: '2026-11-20T00:00:00Z', window_end: '2026-12-02T00:00:00Z' } }
+            ];
+            const w = healthScript.resolveGerminationWindow(records);
+            assert.strictEqual(w.end, '2026-12-11T00:00:00Z', 'Latest Planet record wins, Sentinel is ignored');
+            assert.strictEqual(w.start, '2026-11-28T00:00:00Z');
+
+            assert.strictEqual(healthScript.resolveGerminationWindow([]), null, 'No records -> no window');
+            assert.strictEqual(healthScript.resolveGerminationWindow(null), null);
+            assert.strictEqual(
+                healthScript.resolveGerminationWindow([{ provider: 'sentinel2', date: '2026-12-08T00:00:00Z', analysisWindow: { window_end: '2026-12-11T00:00:00Z' } }]),
+                null,
+                'Sentinel-only germination data yields no window (Planet-only rule)'
+            );
+            assert.strictEqual(
+                healthScript.resolveGerminationWindow([{ provider: 'planet', date: '2026-12-08T00:00:00Z' }]),
+                null,
+                'Planet record without analysisWindow yields no window'
+            );
+        }
+    },
+    {
+        name: 'isGerminationWindowOpen (window_end is inclusive)',
+        fn: () => {
+            const w = { start: '2026-11-28T00:00:00Z', end: '2026-12-11T00:00:00Z' };
+            // Reference days are built in LOCAL time so the assertions hold in any timezone.
+            const localDay = (y, m, d, h) => new Date(y, m, d, h || 0, 0, 0);
+            assert.strictEqual(healthScript.isGerminationWindowOpen(w, localDay(2026, 11, 1)), true, 'Before end -> open');
+            assert.strictEqual(healthScript.isGerminationWindowOpen(w, localDay(2026, 11, 11)), true, 'On end day -> still open');
+            assert.strictEqual(healthScript.isGerminationWindowOpen(w, localDay(2026, 11, 11, 23)), true, 'End day stays open all day');
+            assert.strictEqual(healthScript.isGerminationWindowOpen(w, localDay(2026, 11, 12)), false, 'Day after end -> closed');
+            assert.strictEqual(healthScript.isGerminationWindowOpen(null, localDay(2026, 11, 1)), false, 'No window -> treated as closed');
+            assert.strictEqual(healthScript.isGerminationWindowOpen({ end: 'not-a-date' }, localDay(2026, 11, 1)), false);
+            assert.strictEqual(healthScript.formatUtcDateToDMY('2026-12-11T00:00:00Z'), '11-12-2026', 'Window dates render as sent, not shifted by timezone');
+        }
+    },
+    {
+        name: 'resolveHealthDisplayMode / applyHealthDisplayMode (mode + legacy alias)',
+        fn: () => {
+            const r = healthScript.resolveHealthDisplayMode;
+            assert.strictEqual(r(null, false), 'legacy', 'No V2 config, indicators enabled -> legacy');
+            assert.strictEqual(r(null, true), 'rawIndex', 'No V2 config, indicators disabled -> rawIndex');
+            assert.strictEqual(r({ enabled: true }, false), 'cropMetricsV2', 'V2 config wins');
+            assert.strictEqual(r({ enabled: 'true' }, true), 'cropMetricsV2', 'String "true" counts');
+            assert.strictEqual(r({ enabled: false }, true), 'rawIndex', 'V2 disabled falls back to the legacy flag');
+
+            healthScript.applyHealthDisplayMode('cropMetricsV2');
+            assert.strictEqual(global.window.healthDisplayMode, 'cropMetricsV2');
+            assert.strictEqual(global.window.healthIndicatorsDisabled, false, 'V2 must not set the rawIndex alias');
+            healthScript.applyHealthDisplayMode('rawIndex');
+            assert.strictEqual(global.window.healthIndicatorsDisabled, true, 'rawIndex keeps the legacy alias true');
+            healthScript.applyHealthDisplayMode('bogus');
+            assert.strictEqual(global.window.healthDisplayMode, 'legacy', 'Unknown modes fall back to legacy');
+            assert.strictEqual(global.window.healthIndicatorsDisabled, false);
+        }
+    },
+    {
+        name: 'getHealthCategories / getHealthCategoryLabel (per type and mode)',
+        fn: () => {
+            const c = healthScript.getHealthCategories;
+            assert.deepStrictEqual(c('greenness', 'legacy'), ['Normal', 'Early Symptoms Noted', 'Plots Need Attention']);
+            assert.deepStrictEqual(c('greenness', 'rawIndex'), ['Normal', 'Early Symptoms Noted', 'Plots Need Attention']);
+            assert.deepStrictEqual(c('greenness', 'cropMetricsV2'), ['Optimal', 'Sub-Optimal', 'Critical']);
+            assert.deepStrictEqual(c('water', 'cropMetricsV2'), ['Optimal', 'Sub-Optimal', 'Critical']);
+            assert.deepStrictEqual(c('germination', 'cropMetricsV2'), ['Good', 'Moderate', 'Need Attention'], 'Germination keeps its own scale in every mode');
+            assert.deepStrictEqual(c('overall', 'cropMetricsV2'), ['Normal', 'Moderate Stress', 'High Stress']);
+            assert.strictEqual(healthScript.getHealthCategoryLabel('greenness', 'cropMetricsV2', 'Critical'), 'Critical');
+            assert.strictEqual(healthScript.getHealthCategoryLabel('overall', 'cropMetricsV2', 'High Stress'), 'High Stress');
+        }
+    },
+    {
+        name: 'getHealthValueField (mode-specific field routing, water is Sentinel-only)',
+        fn: () => {
+            const f = healthScript.getHealthValueField;
+            assert.strictEqual(f('greenness', 'legacy').p, 'planetGreenness');
+            assert.strictEqual(f('greenness', 'rawIndex').p, 'planetNdvi');
+            assert.strictEqual(f('greenness', 'cropMetricsV2').p, 'planetVigor');
+            assert.strictEqual(f('nitrogen', 'cropMetricsV2').s, 'sentinelNutrition');
+            assert.strictEqual(f('nitrogen', 'rawIndex').pl, 'plNdre');
+
+            ['legacy', 'rawIndex', 'cropMetricsV2'].forEach(m => {
+                assert.strictEqual(f('water', m).p, null, `Water has no Planet source in ${m} mode`);
+            });
+            assert.strictEqual(f('water', 'legacy').s, 'sentinelWaterStress');
+            assert.strictEqual(f('water', 'rawIndex').s, 'sentinelLswi');
+            assert.strictEqual(f('water', 'cropMetricsV2').s, 'sentinelWaterStatus');
+            assert.strictEqual(f('germination', 'cropMetricsV2').pDate, 'planetGermDate', 'Germination keeps its own dates');
+        }
+    },
+    {
+        name: 'classifyHealthValue (per mode)',
+        fn: () => {
+            const c = healthScript.classifyHealthValue;
+            healthScript.applyHealthDisplayMode('cropMetricsV2');
+            assert.strictEqual(c('greenness', 'subOptimal', 'cropMetricsV2'), 'Sub-Optimal');
+            assert.strictEqual(c('water', 'critical', 'cropMetricsV2'), 'Critical');
+            assert.strictEqual(c('greenness', 0.8, 'cropMetricsV2'), '-', 'A raw number is not a V2 verdict');
+            assert.strictEqual(c('overall', 'High Stress', 'cropMetricsV2'), 'High Stress');
+            assert.strictEqual(c('overall', 'Critical', 'cropMetricsV2'), '-', 'Overall only accepts its own scale');
+            assert.strictEqual(c('germination', 'needsAttention', 'cropMetricsV2'), 'Need Attention');
+
+            healthScript.applyHealthDisplayMode('rawIndex');
+            assert.strictEqual(c('greenness', 0.8, 'rawIndex'), 'Normal');
+            assert.strictEqual(c('greenness', 0.5, 'rawIndex'), 'Early Symptoms Noted');
+            assert.strictEqual(c('greenness', 0.1, 'rawIndex'), 'Plots Need Attention');
+            assert.strictEqual(c('greenness', '-', 'rawIndex'), '-');
+
+            healthScript.applyHealthDisplayMode('legacy');
+            assert.strictEqual(c('greenness', 'normal', 'legacy'), 'Normal');
+            assert.strictEqual(c('greenness', 'plots_need_attention', 'legacy'), 'Plots Need Attention');
+            assert.strictEqual(c('greenness', '-', 'legacy'), '-');
+        }
+    },
+    {
+        name: 'resolveOverallHealthForPlot (germination window gating)',
+        fn: () => {
+            healthScript.applyHealthDisplayMode('cropMetricsV2');
+            const V2 = 'cropMetricsV2';
+
+            const basePlot = {
+                plotName: 'P1',
+                planetDate: '2026-12-17T00:00:00Z',
+                sentinelDate: '2026-12-16T00:00:00Z',
+                planetVigor: 'optimal',
+                planetNutrition: 'optimal',
+                sentinelVigor: 'optimal',
+                sentinelNutrition: 'optimal',
+                sentinelWaterStatus: 'optimal',
+                planetGermDate: '2026-12-08T00:00:00Z',
+                planetGermination: 'needsAttention',
+                sentinelGermDate: '2026-12-08T00:00:00Z',
+                sentinelGermination: 'needsAttention'
+            };
+
+            // Window closed -> judged on the 3 indicators, germination ignored
+            const closed = Object.assign({}, basePlot, { inGerminationWindow: 'No' });
+            let o = healthScript.resolveOverallHealthForPlot(closed, V2, true);
+            assert.strictEqual(o.status, 'Normal', 'Closed window: a bad germination value must not drag Overall down');
+            assert.strictEqual(o.source, 'Indicators');
+
+            // Window open -> judged on germination alone
+            const open = Object.assign({}, basePlot, { inGerminationWindow: 'Yes' });
+            o = healthScript.resolveOverallHealthForPlot(open, V2, true);
+            assert.strictEqual(o.status, 'High Stress', 'Open window: germination alone drives Overall');
+            assert.strictEqual(o.source, 'Germination');
+
+            // Window open but germination was not loaded -> fall back to the 3 indicators
+            o = healthScript.resolveOverallHealthForPlot(open, V2, false);
+            assert.strictEqual(o.status, 'Normal', 'Germination not loaded -> computed from 3 indicators');
+            assert.strictEqual(o.source, 'Indicators');
+
+            // A critical indicator outranks a sub-optimal one
+            const stressed = Object.assign({}, basePlot, {
+                inGerminationWindow: 'No',
+                planetVigor: 'subOptimal',
+                sentinelVigor: 'subOptimal',
+                sentinelWaterStatus: 'critical'
+            });
+            assert.strictEqual(healthScript.resolveOverallHealthForPlot(stressed, V2, true).status, 'High Stress');
+
+            // Not V2 -> no Overall at all
+            assert.strictEqual(healthScript.resolveOverallHealthForPlot(closed, 'legacy', true).status, '-');
+            assert.strictEqual(healthScript.resolveOverallHealthForPlot(closed, 'rawIndex', true).status, '-');
+
+            // decorateOverallHealth stamps the results in place
+            const rows = [Object.assign({}, open)];
+            healthScript.decorateOverallHealth(rows, V2, true);
+            assert.strictEqual(rows[0].overallHealth, 'High Stress');
+            assert.strictEqual(rows[0].overallSource, 'Germination');
+
+            healthScript.applyHealthDisplayMode('legacy');
+        }
+    },
+    {
+        name: 'V2 reads its own record selection (falls back past captures with no cropMetrics)',
+        fn: () => {
+            // The newest capture (16-12) carries statistics but no cropMetrics, so V2 must
+            // report the newest capture that DOES have them (11-12), while legacy/rawIndex
+            // keep using the overall latest capture.
+            const res = {
+                plotName: 'P1',
+                planetDate: '-', sentinelDate: '2026-12-16T00:00:00Z',
+                sentinelNdvi: 0.72, sentinelGreenness: 'normal', sentinelWaterStress: 'normal',
+                planetV2Date: '-', sentinelV2Date: '2026-12-11T00:00:00Z',
+                sentinelVigor: 'subOptimal', sentinelNutrition: 'optimal', sentinelWaterStatus: 'critical',
+                plDate: '2026-12-01T00:00:00Z', plProvider: 'Sentinel',
+                plV2Date: '2026-12-04T00:00:00Z', plV2Provider: 'Sentinel',
+                plWaterStatusDate: '2026-12-04T00:00:00Z', plWaterStatus: 'optimal'
+            };
+
+            const v2 = healthScript.getHealthMetricForPlot(res, 'greenness', 'cropMetricsV2');
+            assert.strictEqual(v2.status, 'Sub-Optimal', 'V2 must read the record that carries cropMetrics');
+            assert.strictEqual(v2.date, '2026-12-11T00:00:00Z', 'V2 reports that record\'s own date, not the latest capture');
+
+            const water = healthScript.getHealthMetricForPlot(res, 'water', 'cropMetricsV2');
+            assert.strictEqual(water.status, 'Critical');
+            assert.strictEqual(water.date, '2026-12-11T00:00:00Z');
+
+            healthScript.applyHealthDisplayMode('rawIndex');
+            const raw = healthScript.getHealthMetricForPlot(res, 'greenness', 'rawIndex');
+            assert.strictEqual(raw.status, 'Normal', 'rawIndex is unaffected by the V2 selection');
+            assert.strictEqual(raw.date, '2026-12-16T00:00:00Z', 'rawIndex still uses the overall latest capture');
+            healthScript.applyHealthDisplayMode('legacy');
+
+            // Field routing keeps the two selections separate
+            assert.strictEqual(healthScript.getHealthValueField('greenness', 'cropMetricsV2').sDate, 'sentinelV2Date');
+            assert.strictEqual(healthScript.getHealthValueField('greenness', 'legacy').sDate, 'sentinelDate');
+            assert.strictEqual(healthScript.getHealthValueField('water', 'cropMetricsV2').plDate, 'plWaterStatusDate');
+            assert.strictEqual(healthScript.getHealthValueField('water', 'legacy').plDate, 'plWaterDate');
         }
     }
 ];

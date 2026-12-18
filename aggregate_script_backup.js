@@ -3017,6 +3017,13 @@ async function fetchHealthIndicatorsConfig() {
     } catch (e) {
         console.warn('Failed to fetch HEALTH_INDICATORS_DISABLE config, default to False', e);
     }
+    // Seed the Health display mode from config. The header dropdown can override it
+    // afterwards without re-fetching, for migration/comparison testing.
+    // NOTE: no tenant-config key exists yet for Crop Health V2 — pass that payload as the
+    // first argument here once backend names one.
+    if (typeof applyHealthDisplayMode === 'function' && typeof resolveHealthDisplayMode === 'function') {
+        applyHealthDisplayMode(resolveHealthDisplayMode(null, healthIndicatorsDisabled));
+    }
     updateGerminationCheckboxVisibility();
 }
 

@@ -5,9 +5,10 @@ This document serves as the single source of truth for the features, calculation
 ---
 
 ## 1. Feature Overview & Domain Definitions
-The Health Module aggregates satellite indices (primarily from Planet and Sentinel-2 providers) for agricultural plots to determine crop health anomalies. It operates in two configuration modes:
-1. **Legacy Mode**: Computes deviations from historical normal categories (Greenness, Nutrient Uptake, Water Stress).
-2. **Raw Index Mode (`HEALTH_INDICATORS_DISABLED` = true)**: Switches calculations to direct fractional index mean values (NDVI, NDRE, LSWI) and maps them to fixed mathematical ranges.
+The Health Module aggregates satellite indices (primarily from Planet and Sentinel-2 providers) for agricultural plots to determine crop health anomalies. It operates in **three** display modes, selected by the `Mode` dropdown in the Health header (`health-display-mode`):
+1. **Legacy Mode (`legacy`)**: Computes deviations from historical normal categories (Greenness, Nutrient Uptake, Water Stress) via `plotDeviationNDVI` / `plotDeviationNDRE` / `plotDeviationLSWI`.
+2. **Raw Index Mode (`rawIndex`, i.e. `HEALTH_INDICATORS_DISABLED` = true)**: Switches calculations to direct fractional index mean values (NDVI, NDRE, LSWI) and maps them to fixed mathematical ranges.
+3. **Crop Health V2 Mode (`cropMetricsV2`)**: Consumes the revamped `cropMetrics` block (Crop Vigor, Crop Nutrition, Crop Water Status) and adds the Overall Crop Health roll-up. See Section 6.
 3. **Plot Risk (PR) Filtered API Execution**: Health data processing and all associated API requests (Sustainability, Satellite, and Germination) are dispatched exclusively for Plot Risk-enabled plots (`window.verifiedHealthPlots`). Plots without PR capability in the project are bypassed to eliminate unnecessary API requests and maintain strict consistency with PR verification.
 4. **Script Execution Order (Important for Runtime Behavior)**: `aggregate_dashboard_backup.html` loads scripts as `api.js` (module) → `components/export_manager.js` (defer) → `aggregate_script_backup.js` (defer) → `Aggregate-Data-Testing/health_script.js` (classic script, **no `defer`**). Per HTML parsing rules, the non-deferred `health_script.js` actually executes **first**, synchronously mid-parse, before the deferred scripts run after the document finishes parsing. All Health-module functions (`formatHealthStatus`, `getHealthStatusColor`, `classifyValueToStatus`, `formatGerminationStatus`, `getGerminationColor`, `isWithinAnalysisWindow`, `getPrEnabledPlots`, `handleLoadHealthData`) exist only in `health_script.js` and are unconditionally authoritative — there is no naming collision with `aggregate_script_backup.js` for Health logic. (Note: 15 Yield-prediction helper functions *are* duplicated between the two files; see `YIELD_MODULE_SOP.md` for that collision's runtime implications — it does not affect the Health module.)
 
@@ -72,6 +73,50 @@ Two **independent** checkboxes control harvested-plot visibility (not a single u
 
 ---
 
+## 6. Crop Health V2 (`cropMetricsV2` Mode)
+
+### A. Display Mode Selection & Single-Pass Extraction
+* **Mode resolution**: `resolveHealthDisplayMode(v2Config, indicatorsDisabled)` (`health_script.js`) — an explicit V2 config (`data.enabled === true`) wins; otherwise `rawIndex` when `HEALTH_INDICATORS_DISABLED` is true, else `legacy`. **No tenant-config key exists for V2 yet**: `fetchHealthIndicatorsConfig()` (`aggregate_script_backup.js`) currently passes `null` as `v2Config`, so the mode seeds to legacy/rawIndex and the header dropdown is the only way to reach V2. Pass the real payload there once backend names a key.
+* **`applyHealthDisplayMode(mode)`** stores `window.healthDisplayMode` and keeps the legacy alias `window.healthIndicatorsDisabled` in sync (true only for `rawIndex`), so untouched call sites (e.g. `formatHealthStatus`) keep behaving as before. `getHealthDisplayMode()` treats the dropdown as authoritative when present.
+* **Single-pass extraction**: `extractRecordValues()` inside `handleLoadHealthData` pulls **all three modes' fields** from every selected record in one pass (raw means, legacy deviations, V2 verdicts + percentage splits). Switching modes is therefore a pure re-render with **no second API call**.
+* **Record eligibility**: a Planet/Sentinel record is selected as "latest" for legacy/rawIndex when it has **either** `statistics.ndvi` **or** `cropMetrics[0]`.
+* **V2 has its own record selection (`metricRecords`)**: the newest capture can carry `statistics` but an **empty `cropMetrics`**, which would make every V2 verdict `-`. V2 therefore selects the latest record that actually carries `cropMetrics[0]`, falling back past captures that do not — independently for the latest Planet record, the latest Sentinel record, the PL record, and the Sentinel-only PL Crop Water Status record. Legacy/rawIndex selection is untouched.
+* **Consequence — V2 dates differ**: because of the above, the date shown for a V2 indicator can be *older* than the latest capture shown in legacy/rawIndex. V2 therefore stores its own date fields (`planetV2Date`, `sentinelV2Date`, `plV2Date`, `plWaterStatusDate`), routed through `getHealthValueField(type, mode)`, and the base table's `L` (Latest) badge compares the two dates actually rendered in that cell rather than a single global pair.
+* **Diagnostic**: when a plot has valid satellite records but **none** carry `metrics.cropMetrics[0]`, `handleLoadHealthData` logs a `[Health V2]` console warning naming the plot's `caId` and the keys present on the latest record's `metrics`. All-`-` V2 columns with no such warning mean the records *do* carry cropMetrics and the fault is elsewhere.
+
+### B. Status Mapping
+`formatCropMetricStatus(val)` maps `overallCropVigor` / `overallCropNutrition` / `overallCropWaterStatus` **verbatim** (case- and separator-insensitive):
+| API value | Display status | Hex Color |
+| :--- | :--- | :--- |
+| `optimal` | `Optimal` | `#10b981` (Green) |
+| `subOptimal` | `Sub-Optimal` | `#f59e0b` (Yellow) |
+| `critical` | `Critical` | `#ef4444` (Red) |
+| anything else / missing | `-` (No Data) | — |
+
+**The percentage splits are never used to derive the verdict.** Observed counter-example: a Sentinel capture with `moderateVigor: 33.9` is `optimal` while a Planet capture with `moderateVigor: 35.18` is `subOptimal` — thresholds differ by provider/backend. `cropVigor` / `cropNutrition` / `cropWaterStatus` percentages are carried only as a base-table cell tooltip (`formatMetricPctTooltip`).
+
+**Crop Water Status remains Sentinel-only** in V2, exactly as LSWI was: Planet `cropMetrics` entries carry no `cropWaterStatus`. `getHealthValueField(type, mode)` returns `p: null` for `water` in every mode.
+
+### C. Overall Crop Health Roll-Up
+* **Categories**: `Normal` / `Moderate Stress` / `High Stress`, rendered by a dedicated full-width card (`health-overall-card`) above the KPI grid, with its own analysis-window input (`health-overall-window`, default 15) and the same pie + legend + drill-down behaviour as the other cards. Shown in V2 mode only.
+* **Precedence** (`getOverallHealthStatus(statuses)`): any `Critical` → `High Stress`; else any `Sub-Optimal` → `Moderate Stress`; else `Normal`. Contributors that resolve to `-` are **ignored**, not treated as stress; if no contributor is usable the result is `-`.
+* **It is never a simultaneous 4-way combination.** `resolveOverallHealthForPlot(res, mode, germinationLoaded)`:
+  * Germination loaded **and** the plot is inside its germination window → judged on **germination alone** (`germinationToMetricStatus`: Good→Optimal, Moderate→Sub-Optimal, Need Attention→Critical). `overallSource = 'Germination'`.
+  * Otherwise → judged on the **three satellite indicators**; germination does not participate. `overallSource = 'Indicators'`.
+  * Germination not loaded → always the three indicators, whatever the window.
+* `decorateOverallHealth(results, mode, germinationLoaded)` stamps `overallHealth` / `overallDate` / `overallSource` onto each result and is called at the top of `renderHealthKPIDashboard`, `renderHealthSatelliteTable` and `handleHealthApplyFilter`, since the roll-up depends on the provider toggles and so must be re-derived at render time.
+
+### D. Germination Window Gating
+* **Source**: `analysisWindow.window_start` / `window_end` on the **latest Planet** germination record (`resolveGerminationWindow`) — Planet-only, matching the module's existing germination convention. Sentinel records and Planet records lacking `analysisWindow` are ignored; no Planet record with a window ⇒ no window (`-`).
+* **Open/closed** (`isGerminationWindowOpen`): compares **calendar days**, not timestamps — `window_end` arrives as a UTC-midnight stamp but denotes a day, so the end day is read from its **UTC** components and the reference day (default today) from **local** components. The end day is inclusive. `formatUtcDateToDMY()` renders window dates from the same UTC components so the displayed date always matches the date used for gating.
+* **Effect**: in V2 mode the Crop Vigor / Crop Nutrition / Crop Water Status cards bucket in-window plots into a dedicated **`Excluded (In Germination Window)`** row (constant `GERM_WINDOW_EXCLUSION`), separate from the existing outside-window `Excluded (<Status>)` rows, and exclude them from those cards' totals. The Germination card and the Overall card still count them.
+* Stored per plot as `germWindowStart` / `germWindowEnd` / `inGerminationWindow` (`Yes` / `No` / `-`). Also captured: `cropGerminationPerc` and `das`.
+
+### E. Base Table in V2 Mode
+Columns become: Plot Name · **Overall Health** · Crop Vigor (P / S) · Crop Nutrition (P / S) · Crop Water Status (Sentinel) · Germination (P / S) · **Germination Window** · Harvested · Harvested Date · Pre-Germination. The three-line `P: / S: / PL:` cell layout and the `L` (Latest) badge are unchanged in all modes; only the rendered value differs (status word in legacy/V2, 3-decimal mean in rawIndex). The Overall Health cell shows status, date and whether it came `via Germination` or `via Indicators`.
+
+---
+
 ## 3. Previous Latest (PL) Logic
 To provide a comparison timeline:
 1. **Date Selection**: After sorting all valid capture records DESC (latest first), the PL record is selected by filtering out all records captured on the same calendar day as the latest record. The **first record from a strictly previous calendar day** is selected as the Previous Latest (`PL`) record.
@@ -108,6 +153,8 @@ To provide a comparison timeline:
 * **2026-08-14**: Added the "Consider only Planet" checkbox to the Germination card header to filter the pie chart, KPI counts, and active drilldown table rows exclusively to Planet data.
 * **2026-09-01**: Restricted Health data loading (`handleLoadHealthData`) to execute exclusively against Plot Risk (PR) enabled plots (`window.verifiedHealthPlots`) instead of all project plots (`plotsData`), preventing API requests for non-PR plots and synchronizing batch processing indicators.
 * **2026-09-22**: SOP Accuracy Audit — corrected drift between documented formulas and actual code (per the new SOP Update Constraint in `AGENTS.md`). No application code was changed; documentation only. Corrections: range classification bounds are open-ended (`>= 0.66` / `< 0.33`), not closed intervals; documented the previously-missing third provider toggle (`health-provider-preference-toggle`) and the same-calendar-day (not exact-tie) Planet preference rule, plus the separate exact-timestamp tie-break used by the initial sort and the independent strict-`>` rule used by the base-table `L` badge; corrected analysis window default to 15 days only (removed unimplemented "30 days") and documented that it is four independent per-category inputs, not one global window; split the single "Harvest Filtering" rule into its two actually-independent checkboxes (`health-include-harvested` vs. `health-hide-harvested-base-table`); clarified germination status matching is case-insensitive substring/exact matching on a lowercased+trimmed value, not a literal camelCase compare; corrected PL provider-priority claim (no explicit Planet-preference step at PL selection); documented the previously-missing "No Data" bucket exclusion from KPI totals/chart; documented actual script load order (`health_script.js` executes before `aggregate_script_backup.js` despite markup order) confirming no naming collision affects Health-module functions specifically.
+* **2026-12-18 (fix)**: V2 record selection now falls back past captures whose `cropMetrics` is empty, with its own date fields and a per-cell `L` badge; added a `[Health V2]` console diagnostic for plots whose records carry no `cropMetrics` at all.
+* **2026-12-18**: **Crop Health V2 (Phase 1)**. Added the `cropMetricsV2` display mode alongside `legacy` and `rawIndex`, selectable from a new header dropdown (`health-display-mode`) so all three can be compared on one loaded dataset without re-fetching. Greenness→**Crop Vigor**, Nutrient Uptake→**Crop Nutrition**, Water Stress→**Crop Water Status**, read verbatim from `overallCropVigor` / `overallCropNutrition` / `overallCropWaterStatus`. Added the **Overall Crop Health** card (Normal / Moderate Stress / High Stress) and the germination-window gating rule with its own `Excluded (In Germination Window)` bucket. Satellite extraction reworked to a single pass covering all three modes; new result fields `planetNdvi/Ndre`, `sentinelNdvi/Ndre/Lswi`, `planetVigor/Nutrition`, `sentinelVigor/Nutrition/WaterStatus`, their `*Pct` splits, PL equivalents, and `germWindowStart/End` + `inGerminationWindow`. See Section 6. Phase 2 (severity breakdown, trend, driving indicator, app plot-summary comparison column) is not included.
 * **2026-12-04**: Added Pre-Germination exclusion. The latest valid satellite record's `isPreGermination` is checked (that record only), and plots flagged `Yes` are excluded from all KPI aggregation and drill-downs via `getHealthKpiResults`. Added a `Pre-Germination` column to the base details table.
 
 

@@ -3,6 +3,7 @@ var healthGreennessPieChart = null;
 var healthNitrogenPieChart = null;
 var healthWaterPieChart = null;
 var healthGerminationPieChart = null;
+var healthOverallPieChart = null;
 
 // --- State Variables ---
 var currentHealthResults = null;
@@ -39,6 +40,7 @@ function clearHealthUI() {
     if (healthNitrogenPieChart) { healthNitrogenPieChart.destroy(); healthNitrogenPieChart = null; }
     if (healthWaterPieChart) { healthWaterPieChart.destroy(); healthWaterPieChart = null; }
     if (healthGerminationPieChart) { healthGerminationPieChart.destroy(); healthGerminationPieChart = null; }
+    if (healthOverallPieChart) { healthOverallPieChart.destroy(); healthOverallPieChart = null; }
     
     // Reset status label
     const healthStatus = document.getElementById('health-status');
@@ -65,23 +67,26 @@ function clearHealthUI() {
  * Determine which provider's data to use for a given status type (greenness or nitrogen)
  * based on selected options.
  */
-function getTargetProviderData(res, type) {
+function getTargetProviderData(res, type, modeOverride) {
     const sentinelOnly = document.getElementById('health-sentinel-only-toggle')?.checked || false;
     const showProviderPref = document.getElementById('health-provider-preference-toggle')?.checked || false;
+
+    const mode = modeOverride || getHealthDisplayMode();
+    const f = getHealthValueField(type, mode);
 
     // 1. If Sentinel Only is requested, always use Sentinel.
     if (sentinelOnly) {
         return {
-            val: type === 'greenness' ? res.sentinelGreenness : (type === 'nitrogen' ? res.sentinelNitrogen : res.sentinelGermination),
-            date: type === 'germination' ? res.sentinelGermDate : res.sentinelDate
+            val: f.s ? res[f.s] : '-',
+            date: res[f.sDate]
         };
     }
 
     // Determine values and dates
-    const planetVal = type === 'greenness' ? res.planetGreenness : (type === 'nitrogen' ? res.planetNitrogen : res.planetGermination);
-    const planetDate = type === 'germination' ? res.planetGermDate : res.planetDate;
-    const sentinelVal = type === 'greenness' ? res.sentinelGreenness : (type === 'nitrogen' ? res.sentinelNitrogen : res.sentinelGermination);
-    const sentinelDate = type === 'germination' ? res.sentinelGermDate : res.sentinelDate;
+    const planetVal = f.p ? res[f.p] : '-';
+    const planetDate = res[f.pDate];
+    const sentinelVal = f.s ? res[f.s] : '-';
+    const sentinelDate = res[f.sDate];
 
     // 2. If Show Provider Preference is checked, use the current default logic:
     // Prefer Planet if available, fallback to Sentinel.
@@ -133,6 +138,348 @@ function getLatestPreGerminationStatus(sortedValidRecords) {
     if (!Array.isArray(sortedValidRecords) || sortedValidRecords.length === 0) return '-';
     const flag = sortedValidRecords[0]?.isPreGermination;
     return (flag === true || flag === 'true') ? 'Yes' : 'No';
+}
+
+/* =========================================================================
+ * Crop Health V2 (cropMetrics revamp) — display modes, status mapping,
+ * overall roll-up and germination-window gating.
+ * ========================================================================= */
+
+var HEALTH_MODE_LEGACY = 'legacy';
+var HEALTH_MODE_RAW = 'rawIndex';
+var HEALTH_MODE_V2 = 'cropMetricsV2';
+
+var OVERALL_HEALTH_CATEGORIES = ['Normal', 'Moderate Stress', 'High Stress'];
+var CROP_METRIC_CATEGORIES = ['Optimal', 'Sub-Optimal', 'Critical'];
+var GERM_WINDOW_EXCLUSION = 'Excluded (In Germination Window)';
+
+/**
+ * Default display mode. `v2Config` is the tenant-config payload for the crop-health
+ * revamp (not yet wired to a live key — pass null until backend names one);
+ * `indicatorsDisabled` is the existing HEALTH_INDICATORS_DISABLED flag.
+ * An explicit V2 config wins over the legacy flag.
+ */
+function resolveHealthDisplayMode(v2Config, indicatorsDisabled) {
+    if (v2Config && (v2Config.enabled === true || v2Config.enabled === 'true')) return HEALTH_MODE_V2;
+    return indicatorsDisabled ? HEALTH_MODE_RAW : HEALTH_MODE_LEGACY;
+}
+
+/**
+ * Active display mode. The header dropdown is authoritative when present so the
+ * same loaded dataset can be re-rendered in any mode without re-fetching.
+ */
+function getHealthDisplayMode() {
+    if (typeof document !== 'undefined' && document.getElementById) {
+        const sel = document.getElementById('health-display-mode');
+        if (sel && sel.value) return sel.value;
+    }
+    if (typeof window !== 'undefined' && window.healthDisplayMode) return window.healthDisplayMode;
+    const disabled = (typeof window !== 'undefined') && window.healthIndicatorsDisabled;
+    return disabled ? HEALTH_MODE_RAW : HEALTH_MODE_LEGACY;
+}
+
+/**
+ * Sets the active mode and keeps the legacy `healthIndicatorsDisabled` alias in sync
+ * so untouched call sites elsewhere keep behaving as before.
+ */
+function applyHealthDisplayMode(mode) {
+    const resolved = (mode === HEALTH_MODE_RAW || mode === HEALTH_MODE_V2) ? mode : HEALTH_MODE_LEGACY;
+    if (typeof window !== 'undefined') {
+        window.healthDisplayMode = resolved;
+        window.healthIndicatorsDisabled = (resolved === HEALTH_MODE_RAW);
+    }
+    const sel = (typeof document !== 'undefined' && document.getElementById) ? document.getElementById('health-display-mode') : null;
+    if (sel) sel.value = resolved;
+    return resolved;
+}
+
+function handleHealthDisplayModeChange() {
+    const sel = document.getElementById('health-display-mode');
+    applyHealthDisplayMode(sel ? sel.value : HEALTH_MODE_LEGACY);
+    if (typeof updateGerminationCheckboxVisibility === 'function') updateGerminationCheckboxVisibility();
+    activeHealthFilter = null;
+    if (currentHealthResults) renderHealthKPIDashboard(currentHealthResults);
+}
+
+/**
+ * Maps the API's overallCropVigor / overallCropNutrition / overallCropWaterStatus
+ * verdict to a display status. Matching is case/separator insensitive.
+ */
+function formatCropMetricStatus(val) {
+    if (val === undefined || val === null || val === '-' || val === '') return '-';
+    const v = String(val).toLowerCase().trim().replace(/[\s_-]/g, '');
+    if (v === 'optimal') return 'Optimal';
+    if (v === 'suboptimal') return 'Sub-Optimal';
+    if (v === 'critical') return 'Critical';
+    return '-';
+}
+
+function getCropMetricStatusColor(status) {
+    if (status === 'Optimal') return '#10b981';
+    if (status === 'Sub-Optimal') return '#f59e0b';
+    if (status === 'Critical') return '#ef4444';
+    return 'var(--text-secondary)';
+}
+
+function getOverallHealthColor(status) {
+    if (status === 'Normal') return '#10b981';
+    if (status === 'Moderate Stress') return '#f59e0b';
+    if (status === 'High Stress') return '#ef4444';
+    return 'var(--text-secondary)';
+}
+
+/**
+ * Overall roll-up: any Critical -> High Stress; else any Sub-Optimal -> Moderate Stress;
+ * else Normal. Returns '-' when no contributor has a usable status.
+ */
+function getOverallHealthStatus(statuses) {
+    if (!Array.isArray(statuses)) return '-';
+    const valid = statuses.map(formatCropMetricStatus).filter(s => s !== '-');
+    if (valid.length === 0) return '-';
+    if (valid.indexOf('Critical') !== -1) return 'High Stress';
+    if (valid.indexOf('Sub-Optimal') !== -1) return 'Moderate Stress';
+    return 'Normal';
+}
+
+/** Germination verdict mapped onto the Optimal / Sub-Optimal / Critical scale. */
+function germinationToMetricStatus(germValue) {
+    const g = formatGerminationStatus(germValue);
+    if (g === 'Good') return 'Optimal';
+    if (g === 'Moderate') return 'Sub-Optimal';
+    if (g === 'Need Attention') return 'Critical';
+    return '-';
+}
+
+/**
+ * Germination analysis window, taken from the latest PLANET germination record's
+ * `analysisWindow` (Planet-only, matching the module's existing germination convention).
+ */
+function resolveGerminationWindow(germRecords) {
+    if (!Array.isArray(germRecords) || germRecords.length === 0) return null;
+    const planet = germRecords.filter(r =>
+        String(r && r.provider || '').toLowerCase() === 'planet' && r.analysisWindow && r.analysisWindow.window_end
+    );
+    if (planet.length === 0) return null;
+    planet.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+    const w = planet[0].analysisWindow;
+    return { start: w.window_start || '-', end: w.window_end };
+}
+
+/**
+ * `window_end` arrives as a UTC midnight timestamp but means a calendar DAY, so this
+ * compares calendar days (end inclusive) rather than timestamps — otherwise the window
+ * would close hours early or late depending on the viewer's timezone offset.
+ */
+function utcDayKey(dateStr) {
+    const d = new Date(dateStr);
+    if (isNaN(d.getTime())) return null;
+    return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
+}
+
+function localDayKey(date) {
+    const d = date ? new Date(date) : new Date();
+    if (isNaN(d.getTime())) return null;
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+/** Open while the reference day (default today) is on or before `window_end`'s day. */
+function isGerminationWindowOpen(windowObj, referenceDate) {
+    if (!windowObj || !windowObj.end) return false;
+    const endDay = utcDayKey(windowObj.end);
+    if (!endDay) return false;
+    const refDay = localDayKey(referenceDate);
+    if (!refDay) return false;
+    return refDay <= endDay;
+}
+
+/** DD-MM-YYYY from a UTC-midnight date string, so window dates render as sent. */
+function formatUtcDateToDMY(dateStr) {
+    const key = utcDayKey(dateStr);
+    if (!key) return '-';
+    const parts = key.split('-');
+    return `${parts[2]}-${parts[1]}-${parts[0]}`;
+}
+
+/** The three status buckets a KPI card renders, per card type and mode. */
+function getHealthCategories(type, mode) {
+    if (type === 'overall') return OVERALL_HEALTH_CATEGORIES.slice();
+    if (type === 'germination') return ['Good', 'Moderate', 'Need Attention'];
+    if (mode === HEALTH_MODE_V2) return CROP_METRIC_CATEGORIES.slice();
+    return ['Normal', 'Early Symptoms Noted', 'Plots Need Attention'];
+}
+
+function getHealthCategoryLabel(type, mode, cat) {
+    if (type === 'overall' || mode === HEALTH_MODE_V2) {
+        return type === 'germination' ? formatGerminationStatus(cat) : cat;
+    }
+    if (type === 'germination') return formatGerminationStatus(cat);
+    return formatHealthStatus(cat);
+}
+
+function getHealthCategoryColorFor(type, mode, cat) {
+    if (type === 'overall') return getOverallHealthColor(cat);
+    if (type === 'germination') return getGerminationColor(formatGerminationStatus(cat));
+    if (mode === HEALTH_MODE_V2) return getCropMetricStatusColor(cat);
+    return getHealthStatusColor(cat);
+}
+
+/**
+ * Which result fields hold a given card's value, per mode. Water Stress / Crop Water
+ * Status is Sentinel-only in every mode (Planet carries no LSWI and no cropWaterStatus).
+ */
+function getHealthValueField(type, mode) {
+    if (type === 'germination') {
+        return {
+            p: 'planetGermination', s: 'sentinelGermination', pl: 'plGermination',
+            pDate: 'planetGermDate', sDate: 'sentinelGermDate',
+            plDate: 'plGermDate', plProvider: 'plGermProvider'
+        };
+    }
+    if (mode === HEALTH_MODE_V2) {
+        // V2 selects the latest record that actually carries cropMetrics, which can be
+        // older than the overall latest capture — hence its own date fields.
+        const d = { pDate: 'planetV2Date', sDate: 'sentinelV2Date', plDate: 'plV2Date', plProvider: 'plV2Provider' };
+        if (type === 'greenness') return Object.assign({ p: 'planetVigor', s: 'sentinelVigor', pl: 'plVigor' }, d);
+        if (type === 'nitrogen') return Object.assign({ p: 'planetNutrition', s: 'sentinelNutrition', pl: 'plNutrition' }, d);
+        return Object.assign({ p: null, s: 'sentinelWaterStatus', pl: 'plWaterStatus' }, d, { plDate: 'plWaterStatusDate' });
+    }
+    const dates = { pDate: 'planetDate', sDate: 'sentinelDate', plDate: 'plDate', plProvider: 'plProvider' };
+    if (mode === HEALTH_MODE_RAW) {
+        if (type === 'greenness') return Object.assign({ p: 'planetNdvi', s: 'sentinelNdvi', pl: 'plNdvi' }, dates);
+        if (type === 'nitrogen') return Object.assign({ p: 'planetNdre', s: 'sentinelNdre', pl: 'plNdre' }, dates);
+        return Object.assign({ p: null, s: 'sentinelLswi', pl: 'plLswi' }, dates, { plDate: 'plWaterDate' });
+    }
+    if (type === 'greenness') return Object.assign({ p: 'planetGreenness', s: 'sentinelGreenness', pl: 'plGreenness' }, dates);
+    if (type === 'nitrogen') return Object.assign({ p: 'planetNitrogen', s: 'sentinelNitrogen', pl: 'plNitrogen' }, dates);
+    return Object.assign({ p: null, s: 'sentinelWaterStress', pl: 'plWaterStress' }, dates, { plDate: 'plWaterDate' });
+}
+
+/** Turns a raw value into its display status for the given card type and mode. */
+function classifyHealthValue(type, val, mode) {
+    if (type === 'overall') return (OVERALL_HEALTH_CATEGORIES.indexOf(val) !== -1) ? val : '-';
+    if (type === 'germination') return formatGerminationStatus(val);
+    if (mode === HEALTH_MODE_V2) return formatCropMetricStatus(val);
+    if (mode === HEALTH_MODE_RAW && !isNaN(val) && val !== '-') return classifyValueToStatus(val);
+    let status = formatHealthStatus(val);
+    if (status === '0.66 - 1') status = 'Normal';
+    if (status === '0.33 - 0.66') status = 'Early Symptoms Noted';
+    if (status === '-1 - 0.33') status = 'Plots Need Attention';
+    return status;
+}
+
+/**
+ * Single source of truth for "what value/date/status does this plot show for this card",
+ * shared by the KPI aggregation and the base table's drill-down filter.
+ */
+function getHealthMetricForPlot(res, type, mode) {
+    if (!res) return { val: '-', date: '-', status: '-' };
+    if (type === 'overall') {
+        return { val: res.overallHealth || '-', date: res.overallDate || '-', status: classifyHealthValue('overall', res.overallHealth, mode) };
+    }
+
+    let val = '-', date = '-';
+    if (type === 'water') {
+        const f = getHealthValueField('water', mode);
+        val = res[f.s];
+        date = res[f.sDate];
+    } else if (type === 'germination') {
+        const onlyPlanet = (typeof document !== 'undefined' && document.getElementById)
+            ? (document.getElementById('health-germination-only-planet')?.checked || false)
+            : false;
+        if (onlyPlanet) {
+            val = res.planetGermination;
+            date = res.planetGermDate;
+        } else {
+            const t = getTargetProviderData(res, 'germination', mode);
+            val = t.val;
+            date = t.date;
+        }
+    } else {
+        const t = getTargetProviderData(res, type, mode);
+        val = t.val;
+        date = t.date;
+    }
+
+    if (val === undefined || val === null) val = '-';
+    if (!date) date = '-';
+    return { val, date, status: classifyHealthValue(type, val, mode) };
+}
+
+/**
+ * Per-plot Overall Crop Health. Inside the germination window the plot is judged on
+ * germination alone; once the window closes it is judged on the three satellite
+ * indicators. When germination data was not loaded, the three indicators are used.
+ */
+function resolveOverallHealthForPlot(res, mode, germinationLoaded) {
+    if (!res || mode !== HEALTH_MODE_V2) return { status: '-', date: '-', source: '-' };
+
+    if (germinationLoaded && res.inGerminationWindow === 'Yes') {
+        const g = getHealthMetricForPlot(res, 'germination', mode);
+        return {
+            status: getOverallHealthStatus([germinationToMetricStatus(g.val)]),
+            date: g.date,
+            source: 'Germination'
+        };
+    }
+
+    const parts = ['greenness', 'nitrogen', 'water'].map(t => getHealthMetricForPlot(res, t, mode));
+    const times = parts
+        .map(p => new Date(p.date).getTime())
+        .filter(t => !isNaN(t));
+    const latest = times.length ? new Date(Math.max.apply(null, times)).toISOString() : '-';
+    return {
+        status: getOverallHealthStatus(parts.map(p => p.status)),
+        date: latest,
+        source: 'Indicators'
+    };
+}
+
+/** The value shown in a base-table cell: a numeric mean in rawIndex mode, a status elsewhere. */
+function formatHealthDisplayValue(type, val, mode) {
+    if (mode === HEALTH_MODE_RAW) {
+        if (val === undefined || val === null || val === '-' || isNaN(val)) return '-';
+        return parseFloat(val).toFixed(3);
+    }
+    return classifyHealthValue(type, val, mode);
+}
+
+function getHealthDisplayColor(type, val, mode) {
+    const status = classifyHealthValue(type, val, mode);
+    if (type === 'overall') return getOverallHealthColor(status);
+    if (type === 'germination') return getGerminationColor(status);
+    if (mode === HEALTH_MODE_V2) return getCropMetricStatusColor(status);
+    return getHealthStatusColor(status);
+}
+
+/** "normalVigor: 88.57%, moderateVigor: 0%" — shown as a cell tooltip in V2 mode. */
+function formatMetricPctTooltip(pctObj) {
+    if (!pctObj || typeof pctObj !== 'object') return '';
+    return Object.keys(pctObj).map(k => `${k}: ${pctObj[k]}%`).join(', ');
+}
+
+/** Human label for a card type under the active mode (titles, banners, headers). */
+function getHealthTypeLabel(type, mode) {
+    if (type === 'overall') return 'Overall Health';
+    if (type === 'germination') return 'Germination';
+    if (mode === HEALTH_MODE_V2) {
+        return type === 'greenness' ? 'Crop Vigor' : (type === 'nitrogen' ? 'Crop Nutrition' : 'Crop Water Status');
+    }
+    if (mode === HEALTH_MODE_RAW) {
+        return type === 'greenness' ? 'NDVI' : (type === 'nitrogen' ? 'NDRE' : 'LSWI');
+    }
+    return type === 'greenness' ? 'Greenness' : (type === 'nitrogen' ? 'Nutrient' : 'Water Stress');
+}
+
+/** Stamps overallHealth / overallDate / overallSource onto each result before rendering. */
+function decorateOverallHealth(results, mode, germinationLoaded) {
+    if (!Array.isArray(results)) return results;
+    results.forEach(res => {
+        const o = resolveOverallHealthForPlot(res, mode, germinationLoaded);
+        res.overallHealth = o.status;
+        res.overallDate = o.date;
+        res.overallSource = o.source;
+    });
+    return results;
 }
 
 /**
@@ -208,7 +555,7 @@ async function handleLoadHealthData() {
                 : `${satBase}/services/farm/api/plot-risk/satellite?sortBy=capturedDateTime&orderBy=DESC&size=30&caIds=${plot.caId}`;
 
             const loadGermCheckbox = document.getElementById('health-load-germination-checkbox');
-            const shouldLoadGerm = !window.healthIndicatorsDisabled && loadGermCheckbox && loadGermCheckbox.checked;
+            const shouldLoadGerm = getHealthDisplayMode() !== HEALTH_MODE_RAW && loadGermCheckbox && loadGermCheckbox.checked;
 
             let sResp, satResp, gResp;
             let gData = { records: [] };
@@ -280,44 +627,43 @@ async function handleLoadHealthData() {
                         return pB - pA;
                     });
 
-                    // 3. Extract the latest Planet and Sentinel records
+                    // 3. Extract the latest Planet and Sentinel records.
+                    // Every mode's fields are pulled in a single pass so switching the
+                    // display mode later is a pure re-render with no second API call.
+                    const extractRecordValues = (record) => {
+                        const stats = record.metrics?.statistics || null;
+                        const m = record.metrics?.cropMetrics?.[0] || null;
+                        const pick = (obj, key) => (obj && obj[key] !== undefined && obj[key] !== null) ? obj[key] : '-';
+                        return {
+                            date: record.capturedDateTime,
+                            // Raw index means (rawIndex mode)
+                            ndvi: stats && stats.ndvi ? stats.ndvi.mean : '-',
+                            ndre: stats && stats.ndre ? stats.ndre.mean : '-',
+                            lswi: stats && stats.lswi ? stats.lswi.mean : '-',
+                            // Historical deviations (legacy mode)
+                            greenness: pick(m, 'plotDeviationNDVI'),
+                            nitrogen: pick(m, 'plotDeviationNDRE'),
+                            waterStress: pick(m, 'plotDeviationLSWI'),
+                            // Crop Health V2 verdicts + their percentage splits
+                            vigor: pick(m, 'overallCropVigor'),
+                            nutrition: pick(m, 'overallCropNutrition'),
+                            waterStatus: pick(m, 'overallCropWaterStatus'),
+                            vigorPct: m && m.cropVigor ? m.cropVigor : null,
+                            nutritionPct: m && m.cropNutrition ? m.cropNutrition : null,
+                            waterPct: m && m.cropWaterStatus ? m.cropWaterStatus : null,
+                            hasData: !!((stats && stats.ndvi) || m)
+                        };
+                    };
+
                     let planetData = null, sentinelData = null;
                     for (const record of validRecords) {
                         if (record.provider === 'planet' && !planetData) {
-                            if (window.healthIndicatorsDisabled) {
-                                const stats = record.metrics?.statistics;
-                                if (stats && stats.ndvi) {
-                                    planetData = {
-                                        date: record.capturedDateTime,
-                                        greenness: stats.ndvi.mean,
-                                        nitrogen: stats.ndre ? stats.ndre.mean : '-'
-                                    };
-                                }
-                            } else {
-                                const m = record.metrics?.cropMetrics?.[0];
-                                if (m) planetData = { date: record.capturedDateTime, greenness: m.plotDeviationNDVI, nitrogen: m.plotDeviationNDRE };
-                            }
+                            const v = extractRecordValues(record);
+                            if (v.hasData) planetData = v;
                         }
                         if ((record.provider === 'sentinel2' || record.provider === 'sentinel') && !sentinelData) {
-                            if (window.healthIndicatorsDisabled) {
-                                const stats = record.metrics?.statistics;
-                                if (stats && stats.ndvi) {
-                                    sentinelData = {
-                                        date: record.capturedDateTime,
-                                        waterStress: stats.lswi ? stats.lswi.mean : '-',
-                                        greenness: stats.ndvi.mean,
-                                        nitrogen: stats.ndre ? stats.ndre.mean : '-'
-                                    };
-                                }
-                            } else {
-                                const m = record.metrics?.cropMetrics?.[0];
-                                if (m) sentinelData = { 
-                                    date: record.capturedDateTime, 
-                                    waterStress: m.plotDeviationLSWI,
-                                    greenness: m.plotDeviationNDVI,
-                                    nitrogen: m.plotDeviationNDRE
-                                };
-                            }
+                            const v = extractRecordValues(record);
+                            if (v.hasData) sentinelData = v;
                         }
                         if (planetData && sentinelData) break;
                     }
@@ -329,6 +675,47 @@ async function handleLoadHealthData() {
                         return isNaN(d.getTime()) ? '' : d.toDateString();
                     };
 
+                    // 3b. Crop Health V2 selection: pick the latest record that actually
+                    // CARRIES cropMetrics. The newest capture can have `statistics` but no
+                    // cropMetrics, in which case V2 must fall back to the newest capture
+                    // that has them instead of reporting "-". Legacy/rawIndex selection
+                    // above is deliberately left untouched.
+                    const hasMetrics = (r) => !!(r.metrics && r.metrics.cropMetrics && r.metrics.cropMetrics[0]);
+                    const metricRecords = validRecords.filter(hasMetrics);
+
+                    let planetV2 = null, sentinelV2 = null;
+                    for (const record of metricRecords) {
+                        if (record.provider === 'planet' && !planetV2) planetV2 = extractRecordValues(record);
+                        if ((record.provider === 'sentinel2' || record.provider === 'sentinel') && !sentinelV2) sentinelV2 = extractRecordValues(record);
+                        if (planetV2 && sentinelV2) break;
+                    }
+
+                    let plV2 = null;
+                    if (metricRecords.length > 0) {
+                        const latestMetricDay = getCalendarDay(metricRecords[0].capturedDateTime);
+                        const plMetricCandidates = metricRecords.filter(r => getCalendarDay(r.capturedDateTime) !== latestMetricDay);
+                        if (plMetricCandidates.length > 0) {
+                            plV2 = extractRecordValues(plMetricCandidates[0]);
+                            plV2.provider = plMetricCandidates[0].provider === 'planet' ? 'Planet' : 'Sentinel';
+                        }
+                    }
+
+                    // PL Crop Water Status is Sentinel-only, same as PL LSWI
+                    const sentinelMetricRecords = metricRecords.filter(r => r.provider === 'sentinel2' || r.provider === 'sentinel');
+                    let plWaterV2 = null, plWaterV2Date = '-';
+                    if (sentinelMetricRecords.length > 0) {
+                        const latestDay = getCalendarDay(sentinelMetricRecords[0].capturedDateTime);
+                        const cands = sentinelMetricRecords.filter(r => getCalendarDay(r.capturedDateTime) !== latestDay);
+                        if (cands.length > 0) {
+                            plWaterV2 = extractRecordValues(cands[0]);
+                            plWaterV2Date = cands[0].capturedDateTime;
+                        }
+                    }
+
+                    if (validRecords.length > 0 && metricRecords.length === 0) {
+                        console.warn(`[Health V2] Plot ${plot.caId}: ${validRecords.length} valid satellite record(s) but NONE carry metrics.cropMetrics[0] — Crop Vigor/Nutrition/Water Status will show "-". Latest record keys:`, Object.keys(validRecords[0].metrics || {}));
+                    }
+
                     // 4. Extract the PL record (for Greenness & Nitrogen)
                     // Must be strictly from a previous calendar day than the overall latest record (validRecords[0])
                     let plData = null;
@@ -338,71 +725,48 @@ async function handleLoadHealthData() {
                         
                         if (plCandidates.length > 0) {
                             const rec = plCandidates[0];
-                            const isPlanet = rec.provider === 'planet';
-                            plData = {
-                                date: rec.capturedDateTime,
-                                provider: isPlanet ? 'Planet' : 'Sentinel',
-                                greenness: '-',
-                                nitrogen: '-',
-                                waterStress: '-'
-                            };
-
-                            if (window.healthIndicatorsDisabled) {
-                                const stats = rec.metrics?.statistics;
-                                if (stats) {
-                                    plData.greenness = stats.ndvi ? stats.ndvi.mean : '-';
-                                    plData.nitrogen = stats.ndre ? stats.ndre.mean : '-';
-                                }
-                            } else {
-                                const m = rec.metrics?.cropMetrics?.[0];
-                                if (m) {
-                                    plData.greenness = m.plotDeviationNDVI;
-                                    plData.nitrogen = m.plotDeviationNDRE;
-                                }
-                            }
+                            plData = extractRecordValues(rec);
+                            plData.provider = rec.provider === 'planet' ? 'Planet' : 'Sentinel';
                         }
                     }
 
                     // 5. Extract PL Water Stress from a previous Sentinel capture day (since LSWI is Sentinel-only)
                     // Must be strictly from a previous calendar day than the latest Sentinel record (sentinelRecords[0])
                     const sentinelRecords = validRecords.filter(r => r.provider === 'sentinel2' || r.provider === 'sentinel');
-                    let plWaterStressVal = '-';
+                    let plWater = null;
                     let plWaterDateVal = '-';
                     if (sentinelRecords.length > 0) {
                         const latestSentinelDay = getCalendarDay(sentinelRecords[0].capturedDateTime);
                         const plSentinelCandidates = sentinelRecords.filter(r => getCalendarDay(r.capturedDateTime) !== latestSentinelDay);
-                        
+
                         if (plSentinelCandidates.length > 0) {
                             const secSentinel = plSentinelCandidates[0];
                             plWaterDateVal = secSentinel.capturedDateTime;
-                            if (window.healthIndicatorsDisabled) {
-                                const stats = secSentinel.metrics?.statistics;
-                                if (stats && stats.lswi) {
-                                    plWaterStressVal = stats.lswi.mean;
-                                }
-                            } else {
-                                const m = secSentinel.metrics?.cropMetrics?.[0];
-                                if (m && m.plotDeviationLSWI !== undefined) {
-                                    plWaterStressVal = m.plotDeviationLSWI;
-                                }
-                            }
+                            plWater = extractRecordValues(secSentinel);
                         }
                     }
                     if (plData) {
-                        plData.waterStress = plWaterStressVal;
+                        plData.waterStress = plWater ? plWater.waterStress : '-';
+                        plData.lswi = plWater ? plWater.lswi : '-';
+                        plData.waterStatus = plWater ? plWater.waterStatus : '-';
                         plData.waterDate = plWaterDateVal;
                     }
 
                     // 6. Pre-Germination: check only the latest valid record (older ones are implied)
                     const preGermination = getLatestPreGerminationStatus(validRecords);
 
-                    satResult = { planetData, sentinelData, plData, preGermination };
+                    satResult = { planetData, sentinelData, plData, preGermination, planetV2, sentinelV2, plV2, plWaterV2, plWaterV2Date };
                 }
             }
 
             // Handle Germination records
             let planetGerm = null, sentinelGerm = null, plGerm = null;
+            let germWindow = null;
             if (shouldLoadGerm && gData && gData.records) {
+                // Germination analysis window (Planet-only, latest record) — drives the
+                // "other indicators are not used until the window closes" rule.
+                germWindow = resolveGerminationWindow(gData.records);
+
                 const getCalendarDay = (dateStr) => {
                     if (!dateStr || dateStr === '-') return '';
                     const d = new Date(dateStr);
@@ -435,13 +799,17 @@ async function handleLoadHealthData() {
                     if (provider === 'planet' && !planetGerm) {
                         planetGerm = {
                             date: record.date,
-                            value: record.data?.cropGermination || '-'
+                            value: record.data?.cropGermination || '-',
+                            perc: record.data?.cropGerminationPerc || null,
+                            das: record.data?.das
                         };
                     }
                     if ((provider === 'sentinel2' || provider === 'sentinel') && !sentinelGerm) {
                         sentinelGerm = {
                             date: record.date,
-                            value: record.data?.cropGermination || '-'
+                            value: record.data?.cropGermination || '-',
+                            perc: record.data?.cropGerminationPerc || null,
+                            das: record.data?.das
                         };
                     }
                     if (planetGerm && sentinelGerm) break;
@@ -461,6 +829,13 @@ async function handleLoadHealthData() {
                 }
             }
 
+            const pd = satResult?.planetData || null;
+            const sd = satResult?.sentinelData || null;
+            const pl = satResult?.plData || null;
+            const pv2 = satResult?.planetV2 || null;
+            const sv2 = satResult?.sentinelV2 || null;
+            const plv2 = satResult?.plV2 || null;
+
             const isHarvestedToggle = (sData.harvested == true || sData.harvested === 'true' || sData.harvested === 1 || !!rawHarvestDate);
             
             const formatDate = (dateStr) => {
@@ -479,30 +854,66 @@ async function handleLoadHealthData() {
                 isHarvested: isHarvestedToggle ? "Yes" : "No",
                 harvestedDate: formatDate(rawHarvestDate),
                 isPreGermination: satResult?.preGermination || '-',
-                // Satellite fields
-                planetDate: satResult?.planetData ? satResult.planetData.date : '-',
-                planetGreenness: satResult?.planetData ? satResult.planetData.greenness : '-',
-                planetNitrogen: satResult?.planetData ? satResult.planetData.nitrogen : '-',
-                sentinelDate: satResult?.sentinelData ? satResult.sentinelData.date : '-',
-                sentinelWaterStress: satResult?.sentinelData ? satResult.sentinelData.waterStress : '-',
-                sentinelGreenness: satResult?.sentinelData ? satResult.sentinelData.greenness : '-',
-                sentinelNitrogen: satResult?.sentinelData ? satResult.sentinelData.nitrogen : '-',
-                // PL fields
-                plDate: satResult?.plData ? satResult.plData.date : '-',
-                plProvider: satResult?.plData ? satResult.plData.provider : '-',
-                plGreenness: satResult?.plData ? satResult.plData.greenness : '-',
-                plNitrogen: satResult?.plData ? satResult.plData.nitrogen : '-',
-                plWaterStress: satResult?.plData ? satResult.plData.waterStress : '-',
-                plWaterDate: satResult?.plData ? satResult.plData.waterDate : '-',
-                
-                // Germination fields
+                // --- Satellite: latest Planet ---
+                planetDate: pd ? pd.date : '-',
+                planetGreenness: pd ? pd.greenness : '-',
+                planetNitrogen: pd ? pd.nitrogen : '-',
+                planetNdvi: pd ? pd.ndvi : '-',
+                planetNdre: pd ? pd.ndre : '-',
+                // Crop Health V2 uses its own "latest record carrying cropMetrics" selection
+                planetV2Date: pv2 ? pv2.date : '-',
+                planetVigor: pv2 ? pv2.vigor : '-',
+                planetNutrition: pv2 ? pv2.nutrition : '-',
+                planetVigorPct: pv2 ? pv2.vigorPct : null,
+                planetNutritionPct: pv2 ? pv2.nutritionPct : null,
+                // --- Satellite: latest Sentinel ---
+                sentinelDate: sd ? sd.date : '-',
+                sentinelWaterStress: sd ? sd.waterStress : '-',
+                sentinelGreenness: sd ? sd.greenness : '-',
+                sentinelNitrogen: sd ? sd.nitrogen : '-',
+                sentinelNdvi: sd ? sd.ndvi : '-',
+                sentinelNdre: sd ? sd.ndre : '-',
+                sentinelLswi: sd ? sd.lswi : '-',
+                sentinelV2Date: sv2 ? sv2.date : '-',
+                sentinelVigor: sv2 ? sv2.vigor : '-',
+                sentinelNutrition: sv2 ? sv2.nutrition : '-',
+                sentinelWaterStatus: sv2 ? sv2.waterStatus : '-',
+                sentinelVigorPct: sv2 ? sv2.vigorPct : null,
+                sentinelNutritionPct: sv2 ? sv2.nutritionPct : null,
+                sentinelWaterPct: sv2 ? sv2.waterPct : null,
+                // --- PL (Previous Latest) ---
+                plDate: pl ? pl.date : '-',
+                plProvider: pl ? pl.provider : '-',
+                plGreenness: pl ? pl.greenness : '-',
+                plNitrogen: pl ? pl.nitrogen : '-',
+                plNdvi: pl ? pl.ndvi : '-',
+                plNdre: pl ? pl.ndre : '-',
+                plV2Date: plv2 ? plv2.date : '-',
+                plV2Provider: plv2 ? plv2.provider : '-',
+                plVigor: plv2 ? plv2.vigor : '-',
+                plNutrition: plv2 ? plv2.nutrition : '-',
+                plWaterStatusDate: satResult?.plWaterV2Date || '-',
+                plWaterStress: pl ? pl.waterStress : '-',
+                plLswi: pl ? pl.lswi : '-',
+                plWaterStatus: satResult?.plWaterV2 ? satResult.plWaterV2.waterStatus : '-',
+                plWaterDate: pl ? pl.waterDate : '-',
+
+                // --- Germination ---
                 planetGermDate: planetGerm ? planetGerm.date : '-',
                 planetGermination: planetGerm ? planetGerm.value : '-',
+                planetGermPerc: planetGerm ? planetGerm.perc : null,
+                planetGermDas: planetGerm && planetGerm.das !== undefined ? planetGerm.das : '-',
                 sentinelGermDate: sentinelGerm ? sentinelGerm.date : '-',
                 sentinelGermination: sentinelGerm ? sentinelGerm.value : '-',
+                sentinelGermPerc: sentinelGerm ? sentinelGerm.perc : null,
                 plGermDate: plGerm ? plGerm.date : '-',
                 plGermProvider: plGerm ? plGerm.provider : '-',
-                plGermination: plGerm ? plGerm.value : '-'
+                plGermination: plGerm ? plGerm.value : '-',
+
+                // --- Germination analysis window (Planet-only) ---
+                germWindowStart: germWindow ? germWindow.start : '-',
+                germWindowEnd: germWindow ? germWindow.end : '-',
+                inGerminationWindow: germWindow ? (isGerminationWindowOpen(germWindow) ? 'Yes' : 'No') : '-'
             };
         } catch (error) {
             console.error(`Error processing health for plot ${plot.caId}:`, error);
@@ -637,10 +1048,16 @@ function renderHealthKPIDashboard(results) {
     const nitrogenTitle = document.getElementById('health-nitrogen-title-text');
     const waterTitle = document.getElementById('health-water-title-text');
 
-    if (window.healthIndicatorsDisabled) {
+    const mode = getHealthDisplayMode();
+
+    if (mode === HEALTH_MODE_RAW) {
         if (greenTitle) greenTitle.innerHTML = '<i class="fas fa-leaf"></i> NDVI';
         if (nitrogenTitle) nitrogenTitle.innerHTML = '<i class="fas fa-microchip"></i> NDRE';
         if (waterTitle) waterTitle.innerHTML = '<i class="fas fa-tint"></i> LSWI';
+    } else if (mode === HEALTH_MODE_V2) {
+        if (greenTitle) greenTitle.innerHTML = '<i class="fas fa-leaf"></i> Crop Vigor';
+        if (nitrogenTitle) nitrogenTitle.innerHTML = '<i class="fas fa-microchip"></i> Crop Nutrition';
+        if (waterTitle) waterTitle.innerHTML = '<i class="fas fa-tint"></i> Crop Water Status';
     } else {
         if (greenTitle) greenTitle.innerHTML = '<i class="fas fa-leaf"></i> Crop Greenness Status';
         if (nitrogenTitle) nitrogenTitle.innerHTML = '<i class="fas fa-microchip"></i> Nutrient Uptake';
@@ -649,18 +1066,30 @@ function renderHealthKPIDashboard(results) {
 
     // Summary Cards (Always follow the fixed logic)
     updateHealthSummaryCards(results);
-    
+
+    // Germination availability (needed before the Overall roll-up is derived)
+    const loadGermCheckbox = document.getElementById('health-load-germination-checkbox');
+    const showGermination = mode !== HEALTH_MODE_RAW && loadGermCheckbox && loadGermCheckbox.checked;
+
+    // Stamp each plot's Overall Crop Health before any card aggregates it
+    decorateOverallHealth(results, mode, !!showGermination);
+
     // KPI Charts & Drill-downs (Filtered by toggle)
     const includeHarvested = document.getElementById('health-include-harvested')?.checked || false;
     const kpiResults = getHealthKpiResults(results, includeHarvested);
 
+    // Overall Crop Health card (V2 mode only)
+    const overallCard = document.getElementById('health-overall-card');
+    if (mode === HEALTH_MODE_V2) {
+        if (overallCard) overallCard.classList.remove('hidden');
+        renderHealthCategoryKPI('overall', kpiResults);
+    } else if (overallCard) {
+        overallCard.classList.add('hidden');
+    }
+
     renderHealthCategoryKPI('greenness', kpiResults);
     renderHealthCategoryKPI('nitrogen', kpiResults);
     renderHealthCategoryKPI('water', kpiResults);
-
-    // Germination dynamic card visibility and rendering
-    const loadGermCheckbox = document.getElementById('health-load-germination-checkbox');
-    const showGermination = !window.healthIndicatorsDisabled && loadGermCheckbox && loadGermCheckbox.checked;
 
     const germinationCard = document.getElementById('health-germination-card');
     const grid = document.getElementById('health-kpi-grid');
@@ -762,9 +1191,19 @@ function applyHealthWindowDefaults(configData) {
  */
 function handleHealthApplyFilter(type) {
     if (currentHealthResults) {
+        const mode = getHealthDisplayMode();
+        const loadGermCheckbox = document.getElementById('health-load-germination-checkbox');
+        const showGermination = mode !== HEALTH_MODE_RAW && loadGermCheckbox && loadGermCheckbox.checked;
+        decorateOverallHealth(currentHealthResults, mode, !!showGermination);
+
         const includeHarvested = document.getElementById('health-include-harvested')?.checked || false;
         const kpiResults = getHealthKpiResults(currentHealthResults, includeHarvested);
         renderHealthCategoryKPI(type, kpiResults);
+
+        // Germination feeds the Overall roll-up while its window is open, so keep it in step
+        if (type === 'germination' && mode === HEALTH_MODE_V2) {
+            renderHealthCategoryKPI('overall', kpiResults);
+        }
     }
 }
 
@@ -787,9 +1226,11 @@ function renderHealthCategoryKPI(type, results) {
         dateWindowEl.innerHTML = `<i class="far fa-calendar-alt"></i> Window: ${formatDateToDMY(startLimit)} to ${formatDateToDMY(endLimit)}`;
     }
 
-    const categories = type === 'germination'
-        ? ['Good', 'Moderate', 'Need Attention']
-        : ['Normal', 'Early Symptoms Noted', 'Plots Need Attention'];
+    const mode = getHealthDisplayMode();
+    const categories = getHealthCategories(type, mode);
+    // In V2 mode the three satellite indicators are not used while the germination
+    // window is still open; those plots get their own exclusion bucket.
+    const germWindowGated = (mode === HEALTH_MODE_V2) && ['greenness', 'nitrogen', 'water'].indexOf(type) !== -1;
 
     const counts = { 'No Data': 0 };
     const plotBuckets = { 'No Data': [] };
@@ -799,42 +1240,21 @@ function renderHealthCategoryKPI(type, results) {
         plotBuckets[c] = [];
         plotBuckets[`Excluded (${c})`] = [];
     });
+    if (germWindowGated) {
+        counts[GERM_WINDOW_EXCLUSION] = 0;
+        plotBuckets[GERM_WINDOW_EXCLUSION] = [];
+    }
 
     results.forEach(res => {
-        let val = "-", date = "-";
-        if (type === 'greenness') {
-            const target = getTargetProviderData(res, 'greenness');
-            val = target.val;
-            date = target.date;
-        } else if (type === 'nitrogen') {
-            const target = getTargetProviderData(res, 'nitrogen');
-            val = target.val;
-            date = target.date;
-        } else if (type === 'water') {
-            val = res.sentinelWaterStress;
-            date = res.sentinelDate;
-        } else if (type === 'germination') {
-            const onlyPlanet = document.getElementById('health-germination-only-planet')?.checked || false;
-            if (onlyPlanet) {
-                val = res.planetGermination;
-                date = res.planetGermDate;
-            } else {
-                const target = getTargetProviderData(res, 'germination');
-                val = target.val;
-                date = target.date;
-            }
-        }
+        const metric = getHealthMetricForPlot(res, type, mode);
+        const val = metric.val;
+        const date = metric.date;
+        const status = metric.status;
 
-        let status = val;
-        if (type === 'germination') {
-            status = formatGerminationStatus(val);
-        } else if (window.healthIndicatorsDisabled && !isNaN(val) && val !== '-') {
-            status = classifyValueToStatus(val);
-        } else {
-            status = formatHealthStatus(val);
-            if (status === '0.66 - 1') status = 'Normal';
-            if (status === '0.33 - 0.66') status = 'Early Symptoms Noted';
-            if (status === '-1 - 0.33') status = 'Plots Need Attention';
+        if (germWindowGated && res.inGerminationWindow === 'Yes') {
+            counts[GERM_WINDOW_EXCLUSION]++;
+            plotBuckets[GERM_WINDOW_EXCLUSION].push({ name: res.plotName, status: status === '-' ? '-' : status, date: date });
+            return;
         }
 
         if (status === "-" || status === "No Data") {
@@ -869,17 +1289,17 @@ function renderHealthCategoryKPI(type, results) {
     // Pie Chart
     const canvas = document.getElementById(`health-${type}-pie`);
     if (canvas) {
-        let chartRef = (type === 'greenness' ? healthGreennessPieChart : (type === 'nitrogen' ? healthNitrogenPieChart : (type === 'water' ? healthWaterPieChart : healthGerminationPieChart)));
+        let chartRef = (type === 'greenness' ? healthGreennessPieChart : (type === 'nitrogen' ? healthNitrogenPieChart : (type === 'water' ? healthWaterPieChart : (type === 'overall' ? healthOverallPieChart : healthGerminationPieChart))));
         if (chartRef) chartRef.destroy();
 
         const ctx = canvas.getContext('2d');
         const newChart = new Chart(ctx, {
             type: 'pie',
             data: {
-                labels: categories.map(c => type === 'germination' ? formatGerminationStatus(c) : formatHealthStatus(c)),
+                labels: categories.map(c => getHealthCategoryLabel(type, mode, c)),
                 datasets: [{
                     data: data,
-                    backgroundColor: ['#10b981', '#f59e0b', '#ef4444'],
+                    backgroundColor: categories.map(c => getHealthCategoryColorFor(type, mode, c)),
                     borderWidth: 0
                 }]
             },
@@ -897,6 +1317,7 @@ function renderHealthCategoryKPI(type, results) {
         if (type === 'greenness') healthGreennessPieChart = newChart;
         else if (type === 'nitrogen') healthNitrogenPieChart = newChart;
         else if (type === 'water') healthWaterPieChart = newChart;
+        else if (type === 'overall') healthOverallPieChart = newChart;
         else healthGerminationPieChart = newChart;
     }
 
@@ -908,8 +1329,8 @@ function renderHealthCategoryKPI(type, results) {
         categories.forEach((cat, idx) => {
             const count = counts[cat];
             const pct = total > 0 ? Math.round((count / total) * 100) : 0;
-            const color = ['#10b981', '#f59e0b', '#ef4444'][idx];
-            const displayCatName = type === 'germination' ? formatGerminationStatus(cat) : formatHealthStatus(cat);
+            const color = getHealthCategoryColorFor(type, mode, cat);
+            const displayCatName = getHealthCategoryLabel(type, mode, cat);
             html += `
                 <tr style="cursor: pointer; border-bottom: 1px solid var(--border-color);" onclick='showHealthDrillDown("${type}", "${cat}", ${JSON.stringify(plotBuckets[cat]).replace(/'/g, "&apos;")})'>
                     <td style="padding: 0.5rem 0; color: var(--text-secondary);">${displayCatName}</td>
@@ -928,7 +1349,7 @@ function renderHealthCategoryKPI(type, results) {
         excludedCategories.forEach((cat, idx) => {
             const count = counts[cat];
             const color = ['rgba(16, 185, 129, 0.6)', 'rgba(245, 158, 11, 0.6)', 'rgba(239, 68, 68, 0.6)'][idx];
-            const displayLabel = type === 'germination' ? formatGerminationStatus(cat.replace('Excluded (', '').replace(')', '')) : formatHealthStatus(cat.replace('Excluded (', '').replace(')', ''));
+            const displayLabel = getHealthCategoryLabel(type, mode, cat.replace('Excluded (', '').replace(')', ''));
             html += `
                 <tr style="cursor: pointer; border-bottom: 1px solid var(--border-color); opacity: 0.7;" onclick='showHealthDrillDown("${type}", "${cat}", ${JSON.stringify(plotBuckets[cat]).replace(/'/g, "&apos;")})'>
                     <td style="padding: 0.5rem 0; color: var(--text-secondary); font-style: italic; padding-left: 0.5rem;">${displayLabel}</td>
@@ -937,6 +1358,19 @@ function renderHealthCategoryKPI(type, results) {
             `;
         });
 
+        // Plots still inside the germination window: indicators are not applied yet
+        if (germWindowGated) {
+            html += `
+                <tr style="background: rgba(255, 255, 255, 0.05); pointer-events: none;">
+                    <td colspan="2" style="padding: 0.4rem 0 0.2rem 0; font-size: 0.75rem; color: var(--text-secondary); font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; border-bottom: 1px solid var(--border-color);">Excluded (Germination Window)</td>
+                </tr>
+                <tr style="cursor: pointer; border-bottom: 1px solid var(--border-color); opacity: 0.7;" onclick='showHealthDrillDown("${type}", "${GERM_WINDOW_EXCLUSION}", ${JSON.stringify(plotBuckets[GERM_WINDOW_EXCLUSION]).replace(/'/g, "&apos;")})'>
+                    <td style="padding: 0.5rem 0; color: var(--text-secondary); font-style: italic; padding-left: 0.5rem;">In Germination Window</td>
+                    <td style="padding: 0.5rem 0; text-align: right; font-weight: 700; color: rgba(168, 85, 247, 0.8);">${counts[GERM_WINDOW_EXCLUSION]}</td>
+                </tr>
+            `;
+        }
+
         html += '</tbody></table>';
         container.innerHTML = html;
     }
@@ -944,7 +1378,18 @@ function renderHealthCategoryKPI(type, results) {
     // Insight
     const insightEl = document.getElementById(`health-${type}-insight`);
     if (insightEl) {
-        if (type === 'germination') {
+        if (type === 'overall') {
+            const pct = (c) => total > 0 ? Math.round((counts[c] / total) * 100) : 0;
+            insightEl.textContent = `Overall crop health shows ${pct('Normal')}% Normal, ${pct('Moderate Stress')}% Moderate Stress and ${pct('High Stress')}% High Stress across ${total} plots.`;
+        } else if (mode === HEALTH_MODE_V2 && type !== 'germination') {
+            const pct = (c) => total > 0 ? Math.round((counts[c] / total) * 100) : 0;
+            const label = type === 'greenness' ? 'Crop Vigor' : (type === 'nitrogen' ? 'Crop Nutrition' : 'Crop Water Status');
+            let note = '';
+            if (germWindowGated && counts[GERM_WINDOW_EXCLUSION] > 0) {
+                note = ` ${counts[GERM_WINDOW_EXCLUSION]} plot(s) are excluded while still inside the germination window.`;
+            }
+            insightEl.textContent = `${label} shows ${pct('Optimal')}% Optimal, ${pct('Sub-Optimal')}% Sub-Optimal and ${pct('Critical')}% Critical.${note}`;
+        } else if (type === 'germination') {
             const goodPct = total > 0 ? Math.round((counts['Good'] / total) * 100) : 0;
             const modPct = total > 0 ? Math.round((counts['Moderate'] / total) * 100) : 0;
             const attnPct = total > 0 ? Math.round((counts['Need Attention'] / total) * 100) : 0;
@@ -958,8 +1403,8 @@ function renderHealthCategoryKPI(type, results) {
             let normalLabel = 'Normal';
             let attnLabel = 'Needs Attention';
             let earlyLabel = 'Early Symptoms';
-            
-            if (window.healthIndicatorsDisabled) {
+
+            if (mode === HEALTH_MODE_RAW) {
                 displayType = type === 'greenness' ? 'NDVI' : (type === 'nitrogen' ? 'NDRE' : 'LSWI');
                 normalLabel = '0.66 - 1';
                 attnLabel = '-1 - 0.33';
@@ -1021,7 +1466,14 @@ function renderHealthSatelliteTable(results) {
     const sentinelOnly = document.getElementById('health-sentinel-only-toggle')?.checked || false;
     const showProviderPref = document.getElementById('health-provider-preference-toggle')?.checked || false;
     const hideHarvested = document.getElementById('health-hide-harvested-base-table')?.checked || false;
+    const mode = getHealthDisplayMode();
+    const loadGermCheckboxEl = document.getElementById('health-load-germination-checkbox');
+    const showGermination = mode !== HEALTH_MODE_RAW && loadGermCheckboxEl && loadGermCheckboxEl.checked;
+    const isV2 = mode === HEALTH_MODE_V2;
     if (!container) return;
+
+    // Overall Crop Health is derived at render time — stamp it before anything filters on it
+    decorateOverallHealth(results, mode, !!showGermination);
 
     if (!results || results.length === 0) {
         container.innerHTML = '<p style="text-align: center; padding: 2rem; color: var(--text-secondary);">No satellite health data available.</p>';
@@ -1038,41 +1490,15 @@ function renderHealthSatelliteTable(results) {
         const windowInput = document.getElementById(`health-${type}-window`);
         const windowDays = windowInput ? parseInt(windowInput.value, 10) : (type === 'germination' ? 30 : 15);
 
-        filteredResults = filteredResults.filter(res => {
-            let val = "-", date = "-";
-            if (type === 'greenness') {
-                const target = getTargetProviderData(res, 'greenness');
-                val = target.val;
-                date = target.date;
-            } else if (type === 'nitrogen') {
-                const target = getTargetProviderData(res, 'nitrogen');
-                val = target.val;
-                date = target.date;
-            } else if (type === 'water') {
-                val = res.sentinelWaterStress;
-                date = res.sentinelDate;
-            } else if (type === 'germination') {
-                const onlyPlanet = document.getElementById('health-germination-only-planet')?.checked || false;
-                if (onlyPlanet) {
-                    val = res.planetGermination;
-                    date = res.planetGermDate;
-                } else {
-                    const target = getTargetProviderData(res, 'germination');
-                    val = target.val;
-                    date = target.date;
-                }
-            }
+        const germWindowGated = (mode === HEALTH_MODE_V2) && ['greenness', 'nitrogen', 'water'].indexOf(type) !== -1;
 
-            let plotStatus = val;
-            if (type === 'germination') {
-                plotStatus = formatGerminationStatus(val);
-            } else if (window.healthIndicatorsDisabled && !isNaN(val) && val !== '-') {
-                plotStatus = classifyValueToStatus(val);
-            } else {
-                plotStatus = formatHealthStatus(val);
-                if (plotStatus === '0.66 - 1') plotStatus = 'Normal';
-                if (plotStatus === '0.33 - 0.66') plotStatus = 'Early Symptoms Noted';
-                if (plotStatus === '-1 - 0.33') plotStatus = 'Plots Need Attention';
+        filteredResults = filteredResults.filter(res => {
+            const metric = getHealthMetricForPlot(res, type, mode);
+            const plotStatus = metric.status;
+            const date = metric.date;
+
+            if (germWindowGated && res.inGerminationWindow === 'Yes') {
+                return status === GERM_WINDOW_EXCLUSION;
             }
 
             if (plotStatus === "-" || plotStatus === "No Data") {
@@ -1095,13 +1521,18 @@ function renderHealthSatelliteTable(results) {
 
     let filterBannerHtml = '';
     if (activeHealthFilter) {
-        let displayType = activeHealthFilter.type === 'greenness' ? 'Greenness' : (activeHealthFilter.type === 'nitrogen' ? 'Nutrient' : (activeHealthFilter.type === 'water' ? 'Water Stress' : 'Germination'));
-        if (window.healthIndicatorsDisabled) {
-            displayType = activeHealthFilter.type === 'greenness' ? 'NDVI' : (activeHealthFilter.type === 'nitrogen' ? 'NDRE' : 'LSWI');
+        const displayType = getHealthTypeLabel(activeHealthFilter.type, mode);
+        const rawStatus = activeHealthFilter.status;
+        let displayStatusText;
+        if (rawStatus === GERM_WINDOW_EXCLUSION) {
+            displayStatusText = 'In Germination Window';
+        } else if (rawStatus === 'No Data') {
+            displayStatusText = 'No Data';
+        } else if (rawStatus.indexOf('Excluded (') === 0) {
+            displayStatusText = `Excluded — ${getHealthCategoryLabel(activeHealthFilter.type, mode, rawStatus.replace('Excluded (', '').replace(')', ''))}`;
+        } else {
+            displayStatusText = getHealthCategoryLabel(activeHealthFilter.type, mode, rawStatus);
         }
-        const displayStatusText = activeHealthFilter.type === 'germination'
-            ? formatGerminationStatus(activeHealthFilter.status)
-            : formatHealthStatus(activeHealthFilter.status);
         filterBannerHtml = `
             <div style="display: flex; justify-content: space-between; align-items: center; background: rgba(6, 182, 212, 0.08); border: 1px solid rgba(6, 182, 212, 0.2); border-radius: 6px; padding: 0.5rem 1rem; margin-bottom: 1rem;">
                 <span style="font-size: 0.85rem; color: var(--text-primary); font-weight: 500;">
@@ -1117,8 +1548,7 @@ function renderHealthSatelliteTable(results) {
         return;
     }
 
-    const loadGermCheckbox = document.getElementById('health-load-germination-checkbox');
-    const showGermination = !window.healthIndicatorsDisabled && loadGermCheckbox && loadGermCheckbox.checked;
+    const th = (label) => `<th style="padding: 1rem; border-bottom: 2px solid #06b6d4;">${label}</th>`;
 
     let html = filterBannerHtml + `
         <div class="metrics-grid" style="grid-template-columns: 1fr; margin-top: 1rem;">
@@ -1126,14 +1556,16 @@ function renderHealthSatelliteTable(results) {
                 <table style="width: 100%; border-collapse: collapse; font-size: 0.85rem;">
                     <thead>
                         <tr style="background: rgba(6, 182, 212, 0.1); text-align: left;">
-                            <th style="padding: 1rem; border-bottom: 2px solid #06b6d4;">Plot Name</th>
-                            <th style="padding: 1rem; border-bottom: 2px solid #06b6d4;">${window.healthIndicatorsDisabled ? 'NDVI (P / S)' : 'Greenness Status (P / S)'}</th>
-                            <th style="padding: 1rem; border-bottom: 2px solid #06b6d4;">${window.healthIndicatorsDisabled ? 'NDRE (P / S)' : 'Nutrient Uptake (P / S)'}</th>
-                            <th style="padding: 1rem; border-bottom: 2px solid #06b6d4;">${window.healthIndicatorsDisabled ? 'LSWI (Sentinel)' : 'Water Stress Status (Sentinel)'}</th>
-                            ${showGermination ? '<th style="padding: 1rem; border-bottom: 2px solid #06b6d4;">Germination (P / S)</th>' : ''}
-                            <th style="padding: 1rem; border-bottom: 2px solid #06b6d4;">Harvested</th>
-                            <th style="padding: 1rem; border-bottom: 2px solid #06b6d4;">Harvested Date</th>
-                            <th style="padding: 1rem; border-bottom: 2px solid #06b6d4;">Pre-Germination</th>
+                            ${th('Plot Name')}
+                            ${isV2 ? th('Overall Health') : ''}
+                            ${th(getHealthTypeLabel('greenness', mode) + ' (P / S)')}
+                            ${th(getHealthTypeLabel('nitrogen', mode) + ' (P / S)')}
+                            ${th(getHealthTypeLabel('water', mode) + ' (Sentinel)')}
+                            ${showGermination ? th('Germination (P / S)') : ''}
+                            ${showGermination ? th('Germination Window') : ''}
+                            ${th('Harvested')}
+                            ${th('Harvested Date')}
+                            ${th('Pre-Germination')}
                         </tr>
                     </thead>
                     <tbody>
@@ -1145,70 +1577,100 @@ function renderHealthSatelliteTable(results) {
     });
 
     sortedResults.forEach(res => {
-        const fWater = formatHealthStatus(res.sentinelWaterStress);
-
         const formatCellDate = (dateStr) => {
             if (!dateStr || dateStr === '-') return '-';
             const d = new Date(dateStr);
             return isNaN(d.getTime()) ? dateStr : formatDateToDMY(d);
         };
 
-        const planetDateFormatted = formatCellDate(res.planetDate);
-        const sentinelDateFormatted = formatCellDate(res.sentinelDate);
-
-        const hasSentinelNewer = (() => {
-            if (res.sentinelDate !== '-' && res.planetDate !== '-') {
-                const pDate = new Date(res.planetDate);
-                const sDate = new Date(res.sentinelDate);
-                return sDate.getTime() > pDate.getTime();
-            }
-            return res.sentinelDate !== '-' && res.planetDate === '-';
-        })();
-
         const lBadgeHtml = ` <span style="background: rgba(6, 182, 212, 0.15); color: #06b6d4; font-size: 0.65rem; padding: 1px 4px; border-radius: 3px; font-weight: 600; display: inline-block; vertical-align: middle;">L</span>`;
-        const planetLBadge = (!hasSentinelNewer && res.planetDate !== '-') ? lBadgeHtml : '';
-        const sentinelLBadge = (hasSentinelNewer && res.sentinelDate !== '-') ? lBadgeHtml : '';
 
-        const planetGreenStatus = formatHealthStatus(res.planetGreenness);
-        const sentinelGreenStatus = formatHealthStatus(res.sentinelGreenness);
-        const planetNitrogenStatus = formatHealthStatus(res.planetNitrogen);
-        const sentinelNitrogenStatus = formatHealthStatus(res.sentinelNitrogen);
+        const line = (text, color, extraStyle, tooltip) => `<div style="font-size: 0.8rem; font-weight: 600; color: ${color};${extraStyle || ''}"${tooltip ? ` title="${tooltip}"` : ''}>${text}</div>`;
+        const plStyle = ' margin-top: 0.25rem; border-top: 1px dashed rgba(255,255,255,0.1); padding-top: 0.25rem;';
 
-        const formatActualValue = (val) => {
-            if (val === undefined || val === null || val === '-' || isNaN(val)) return '-';
-            return parseFloat(val).toFixed(3);
+        /**
+         * One indicator column: Planet line (skipped for Sentinel-only metrics),
+         * Sentinel line, then the PL line — identical layout in all three modes.
+         */
+        const indicatorCell = (type) => {
+            const f = getHealthValueField(type, mode);
+            const pctField = { greenness: 'VigorPct', nitrogen: 'NutritionPct', water: 'WaterPct' }[type];
+            const planetTip = isV2 && f.p ? formatMetricPctTooltip(res['planet' + pctField]) : '';
+            const sentinelTip = isV2 ? formatMetricPctTooltip(res['sentinel' + pctField]) : '';
+
+            // Dates are mode-specific: V2 reads the latest record carrying cropMetrics,
+            // which may be older than the latest capture used by legacy/rawIndex.
+            const pDateRaw = res[f.pDate];
+            const sDateRaw = res[f.sDate];
+            const pDateText = formatCellDate(pDateRaw);
+            const sDateText = formatCellDate(sDateRaw);
+
+            // The L badge compares the two dates actually shown in this cell
+            const sNewer = (() => {
+                if (sDateRaw && sDateRaw !== '-' && pDateRaw && pDateRaw !== '-') {
+                    return new Date(sDateRaw).getTime() > new Date(pDateRaw).getTime();
+                }
+                return !!(sDateRaw && sDateRaw !== '-' && (!pDateRaw || pDateRaw === '-'));
+            })();
+            const pBadge = (!sNewer && pDateRaw && pDateRaw !== '-') ? lBadgeHtml : '';
+            const sBadgeHtml = (sNewer && sDateRaw && sDateRaw !== '-') ? lBadgeHtml : '';
+
+            let inner = '';
+            if (f.p) {
+                const pVal = formatHealthDisplayValue(type, res[f.p], mode);
+                const pColor = getHealthDisplayColor(type, res[f.p], mode);
+                inner += line((!pDateRaw || pDateRaw === '-') ? 'P: -' : `P: ${pDateText} : ${pVal}${pBadge}`, pColor, '', planetTip);
+            }
+            const sVal = formatHealthDisplayValue(type, res[f.s], mode);
+            const sColor = getHealthDisplayColor(type, res[f.s], mode);
+            const sPrefix = f.p ? 'S: ' : '';
+            inner += line(
+                (!sDateRaw || sDateRaw === '-') ? (f.p ? 'S: -' : '-') : `${sPrefix}${sDateText} : ${sVal}${f.p ? sBadgeHtml : ''}`,
+                sColor,
+                f.p ? ' margin-top: 0.25rem;' : '',
+                sentinelTip
+            );
+
+            // PL: water carries no provider prefix (Sentinel-only in every mode)
+            const isWater = type === 'water';
+            const plRaw = res[f.pl];
+            const plDateRaw = res[f.plDate];
+            const plDateText = formatCellDate(plDateRaw);
+            const plMissing = isWater
+                ? (plRaw === '-' || plRaw === undefined)
+                : (!plDateRaw || plDateRaw === '-');
+            const plVal = formatHealthDisplayValue(type, plRaw, mode);
+            const plColor = plMissing ? 'var(--text-secondary)' : getHealthDisplayColor(type, plRaw, mode);
+            const plProv = (res[f.plProvider] === 'Planet') ? 'P' : 'S';
+            const plText = plMissing
+                ? 'PL: -'
+                : (isWater ? `PL: ${plDateText} : ${plVal}` : `PL: ${plProv} : ${plDateText} : ${plVal}`);
+            inner += line(plText, plColor, plStyle);
+
+            return `<td style="padding: 0.75rem;">${inner}</td>`;
         };
 
-        const displayPlanetGreen = window.healthIndicatorsDisabled ? formatActualValue(res.planetGreenness) : planetGreenStatus;
-        const displaySentinelGreen = window.healthIndicatorsDisabled ? formatActualValue(res.sentinelGreenness) : sentinelGreenStatus;
-        const displayPlanetNitrogen = window.healthIndicatorsDisabled ? formatActualValue(res.planetNitrogen) : planetNitrogenStatus;
-        const displaySentinelNitrogen = window.healthIndicatorsDisabled ? formatActualValue(res.sentinelNitrogen) : sentinelNitrogenStatus;
-        const displayWater = window.healthIndicatorsDisabled ? formatActualValue(res.sentinelWaterStress) : fWater;
+        // Overall Crop Health (V2 only)
+        let overallCellHtml = '';
+        if (isV2) {
+            const oStatus = res.overallHealth || '-';
+            const oColor = getOverallHealthColor(oStatus);
+            const oDate = formatCellDate(res.overallDate);
+            const sourceNote = res.overallSource === 'Germination'
+                ? 'Judged on germination only (germination window still open)'
+                : 'Judged on Crop Vigor / Nutrition / Water Status';
+            overallCellHtml = `
+                <td style="padding: 0.75rem;" title="${sourceNote}">
+                    <div style="font-size: 0.85rem; font-weight: 700; color: ${oColor};">${oStatus}</div>
+                    <div style="font-size: 0.72rem; color: var(--text-secondary); margin-top: 0.2rem;">${oDate === '-' ? '-' : oDate}</div>
+                    <div style="font-size: 0.68rem; color: var(--text-secondary); font-style: italic;">${res.overallSource === 'Germination' ? 'via Germination' : 'via Indicators'}</div>
+                </td>
+            `;
+        }
 
-        // PL (Previous Latest) Calculations
-        const plDateFormatted = formatCellDate(res.plDate);
-        const plGreenStatus = formatHealthStatus(res.plGreenness);
-        const plNitrogenStatus = formatHealthStatus(res.plNitrogen);
-        const plWaterStatus = formatHealthStatus(res.plWaterStress);
-
-        const displayPlGreen = window.healthIndicatorsDisabled ? formatActualValue(res.plGreenness) : plGreenStatus;
-        const displayPlNitrogen = window.healthIndicatorsDisabled ? formatActualValue(res.plNitrogen) : plNitrogenStatus;
-        const displayPlWater = window.healthIndicatorsDisabled ? formatActualValue(res.plWaterStress) : plWaterStatus;
-
-        const plProviderText = res.plProvider === 'Planet' ? 'P' : 'S';
-
-        const plGreenText = res.plDate === '-' ? 'PL: -' : `PL: ${plProviderText} : ${plDateFormatted} : ${displayPlGreen}`;
-        const plGreenColor = res.plDate === '-' ? 'var(--text-secondary)' : getHealthStatusColor(plGreenStatus);
-
-        const plNitrogenText = res.plDate === '-' ? 'PL: -' : `PL: ${plProviderText} : ${plDateFormatted} : ${displayPlNitrogen}`;
-        const plNitrogenColor = res.plDate === '-' ? 'var(--text-secondary)' : getHealthStatusColor(plNitrogenStatus);
-
-        const plWaterDateFormatted = formatCellDate(res.plWaterDate);
-        const plWaterText = (res.plWaterStress === '-') ? 'PL: -' : `PL: ${plWaterDateFormatted} : ${displayPlWater}`;
-        const plWaterColor = (res.plWaterStress === '-') ? 'var(--text-secondary)' : getHealthStatusColor(plWaterStatus);
-
-        // Germination Cell variables
+        // Germination Cell
         let germinationCellHtml = '';
+        let germWindowCellHtml = '';
         if (showGermination) {
             const planetGermDateFormatted = formatCellDate(res.planetGermDate);
             const sentinelGermDateFormatted = formatCellDate(res.sentinelGermDate);
@@ -1236,9 +1698,22 @@ function renderHealthSatelliteTable(results) {
 
             germinationCellHtml = `
                 <td style="padding: 0.75rem;">
-                    <div style="font-size: 0.8rem; font-weight: 600; color: ${getGerminationColor(planetGermStatus)};">${res.planetGermDate === '-' ? 'P: -' : `P: ${planetGermDateFormatted} : ${planetGermStatus}${planetGermLBadge}`}</div>
-                    <div style="font-size: 0.8rem; font-weight: 600; color: ${getGerminationColor(sentinelGermStatus)}; margin-top: 0.25rem;">${res.sentinelGermDate === '-' ? 'S: -' : `S: ${sentinelGermDateFormatted} : ${sentinelGermStatus}${sentinelGermLBadge}`}</div>
-                    <div style="font-size: 0.8rem; font-weight: 600; color: ${plGermColor}; margin-top: 0.25rem; border-top: 1px dashed rgba(255,255,255,0.1); padding-top: 0.25rem;">${plGermDisplayText}</div>
+                    ${line(res.planetGermDate === '-' ? 'P: -' : `P: ${planetGermDateFormatted} : ${planetGermStatus}${planetGermLBadge}`, getGerminationColor(planetGermStatus), '', formatMetricPctTooltip(res.planetGermPerc))}
+                    ${line(res.sentinelGermDate === '-' ? 'S: -' : `S: ${sentinelGermDateFormatted} : ${sentinelGermStatus}${sentinelGermLBadge}`, getGerminationColor(sentinelGermStatus), ' margin-top: 0.25rem;', formatMetricPctTooltip(res.sentinelGermPerc))}
+                    ${line(plGermDisplayText, plGermColor, plStyle)}
+                </td>
+            `;
+
+            const isOpen = res.inGerminationWindow === 'Yes';
+            const windowText = res.germWindowEnd && res.germWindowEnd !== '-'
+                ? (isOpen ? `Open until ${formatUtcDateToDMY(res.germWindowEnd)}` : `Closed ${formatUtcDateToDMY(res.germWindowEnd)}`)
+                : '-';
+            const windowTip = (res.germWindowStart && res.germWindowStart !== '-')
+                ? `Window: ${formatUtcDateToDMY(res.germWindowStart)} to ${formatUtcDateToDMY(res.germWindowEnd)}${res.planetGermDas !== '-' ? ` | DAS: ${res.planetGermDas}` : ''}`
+                : '';
+            germWindowCellHtml = `
+                <td style="padding: 0.75rem;" title="${windowTip}">
+                    <span style="font-size: 0.78rem; font-weight: 600; color: ${isOpen ? '#a855f7' : 'var(--text-secondary)'};">${windowText}</span>
                 </td>
             `;
         }
@@ -1246,21 +1721,12 @@ function renderHealthSatelliteTable(results) {
         html += `
             <tr style="border-bottom: 1px solid var(--border-color)">
                 <td style="padding: 0.75rem; color: var(--text-primary); font-weight: 500;">${res.plotName}</td>
-                <td style="padding: 0.75rem;">
-                    <div style="font-size: 0.8rem; font-weight: 600; color: ${getHealthStatusColor(planetGreenStatus)};">${res.planetDate === '-' ? 'P: -' : `P: ${planetDateFormatted} : ${displayPlanetGreen}${planetLBadge}`}</div>
-                    <div style="font-size: 0.8rem; font-weight: 600; color: ${getHealthStatusColor(sentinelGreenStatus)}; margin-top: 0.25rem;">${res.sentinelDate === '-' ? 'S: -' : `S: ${sentinelDateFormatted} : ${displaySentinelGreen}${sentinelLBadge}`}</div>
-                    <div style="font-size: 0.8rem; font-weight: 600; color: ${plGreenColor}; margin-top: 0.25rem; border-top: 1px dashed rgba(255,255,255,0.1); padding-top: 0.25rem;">${plGreenText}</div>
-                </td>
-                <td style="padding: 0.75rem;">
-                    <div style="font-size: 0.8rem; font-weight: 600; color: ${getHealthStatusColor(planetNitrogenStatus)};">${res.planetDate === '-' ? 'P: -' : `P: ${planetDateFormatted} : ${displayPlanetNitrogen}${planetLBadge}`}</div>
-                    <div style="font-size: 0.8rem; font-weight: 600; color: ${getHealthStatusColor(sentinelNitrogenStatus)}; margin-top: 0.25rem;">${res.sentinelDate === '-' ? 'S: -' : `S: ${sentinelDateFormatted} : ${displaySentinelNitrogen}${sentinelLBadge}`}</div>
-                    <div style="font-size: 0.8rem; font-weight: 600; color: ${plNitrogenColor}; margin-top: 0.25rem; border-top: 1px dashed rgba(255,255,255,0.1); padding-top: 0.25rem;">${plNitrogenText}</div>
-                </td>
-                <td style="padding: 0.75rem;">
-                    <div style="font-size: 0.8rem; font-weight: 600; color: ${getHealthStatusColor(fWater)};">${res.sentinelDate === '-' ? '-' : `${sentinelDateFormatted} : ${displayWater}`}</div>
-                    <div style="font-size: 0.8rem; font-weight: 600; color: ${plWaterColor}; margin-top: 0.25rem; border-top: 1px dashed rgba(255,255,255,0.1); padding-top: 0.25rem;">${plWaterText}</div>
-                </td>
+                ${overallCellHtml}
+                ${indicatorCell('greenness')}
+                ${indicatorCell('nitrogen')}
+                ${indicatorCell('water')}
                 ${germinationCellHtml}
+                ${germWindowCellHtml}
                 <td style="padding: 0.75rem; color: ${res.isHarvested === 'Yes' ? '#10b981' : '#f59e0b'}; font-weight: 600;">${res.isHarvested}</td>
                 <td style="padding: 0.75rem; color: var(--text-secondary);">${res.harvestedDate || '-'}</td>
                 <td style="padding: 0.75rem; color: ${res.isPreGermination === 'Yes' ? '#f59e0b' : 'var(--text-secondary)'}; font-weight: 600;">${res.isPreGermination || '-'}</td>
@@ -2300,6 +2766,31 @@ if (typeof module !== 'undefined') {
         getPrEnabledPlots,
         getLatestPreGerminationStatus,
         getHealthKpiResults,
+        resolveHealthDisplayMode,
+        getHealthDisplayMode,
+        applyHealthDisplayMode,
+        formatCropMetricStatus,
+        getCropMetricStatusColor,
+        getOverallHealthColor,
+        getOverallHealthStatus,
+        germinationToMetricStatus,
+        resolveGerminationWindow,
+        isGerminationWindowOpen,
+        formatUtcDateToDMY,
+        getHealthCategories,
+        getHealthCategoryLabel,
+        getHealthValueField,
+        classifyHealthValue,
+        getHealthMetricForPlot,
+        resolveOverallHealthForPlot,
+        decorateOverallHealth,
+        formatHealthDisplayValue,
+        formatMetricPctTooltip,
+        getHealthTypeLabel,
+        HEALTH_MODE_LEGACY,
+        HEALTH_MODE_RAW,
+        HEALTH_MODE_V2,
+        GERM_WINDOW_EXCLUSION,
         resolveUnitId,
         getDynamicFactor,
         getFallbackFactor,
