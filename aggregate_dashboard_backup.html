@@ -454,6 +454,12 @@
                         <input type="checkbox" id="health-load-v2-satellite-checkbox">
                         <span>Load V2 Satellite Data</span>
                     </label>
+                    <label id="health-load-app-summary-wrapper"
+                        style="display: flex; align-items: center; gap: 0.5rem; cursor: pointer; color: var(--text-primary); font-weight: 500; font-size: 0.85rem;"
+                        title="Fetches the application's own crop-health plot-summary card for each plot and shows it beside our computed values for comparison. Read-only — it never feeds our KPIs.">
+                        <input type="checkbox" id="health-load-app-summary-checkbox">
+                        <span>Load App Plot Summary (compare)</span>
+                    </label>
                     <label id="health-load-germination-wrapper" class="hidden"
                         style="display: flex; align-items: center; gap: 0.5rem; cursor: pointer; color: var(--text-primary); font-weight: 500; font-size: 0.85rem;">
                         <input type="checkbox" id="health-load-germination-checkbox">
@@ -546,11 +552,13 @@
                             <i class="far fa-calendar-alt"></i> Date Window: Calculating...
                         </div>
                     </div>
-                    <div style="display: grid; grid-template-columns: 220px 1fr; gap: 1.5rem; align-items: center;">
+                    <div
+                        style="display: grid; grid-template-columns: minmax(0, 200px) minmax(0, 1fr) minmax(0, 1.2fr); gap: 1.5rem; align-items: start;">
                         <div style="height: 190px; position: relative;">
                             <canvas id="health-overall-pie"></canvas>
                         </div>
-                        <div id="health-overall-table"></div>
+                        <div id="health-overall-table" style="min-width: 0;"></div>
+                        <div id="health-stress-panel" style="min-width: 0;"></div>
                     </div>
                     <p id="health-overall-insight"
                         style="margin-top: 1rem; font-size: 0.85rem; color: var(--text-secondary); line-height: 1.4; border-top: 1px solid var(--border-color); padding-top: 0.75rem;">
@@ -559,7 +567,7 @@
 
                 <!-- KPI Analysis Grid (Greenness, Nitrogen, Water Stress) -->
                 <div id="health-kpi-grid" class="metrics-grid"
-                    style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 1.5rem; margin-bottom: 2rem;">
+                    style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1.5rem; margin-bottom: 2rem;">
                     <!-- Greenness Section -->
                     <div class="metric-card" style="padding: 1.25rem;">
                         <h3 id="health-greenness-title-text"

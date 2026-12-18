@@ -6,7 +6,7 @@ const { selectYieldPredictionParameters, extractGrowthStageData } = require('../
 // Ratchets forward to tests.length after every task — represents "tests that existed
 // before the CURRENT task's changes", not a fixed historical constant. If this is not
 // bumped, "new" count keeps counting tests added in past sessions as if they were new.
-const baselineCount = 57;
+const baselineCount = 62;
 
 const tests = [
     {
@@ -2373,6 +2373,202 @@ const tests = [
             assert.deepStrictEqual(
                 healthScript.getHealthKpiResults(rows, false, 'legacy').map(r => r.plotName), ['A', 'B'],
                 'Legacy mode is unaffected');
+        }
+    },
+    {
+        name: 'mapAppStressStatus + compareHealthToApp (comparison layer)',
+        fn: () => {
+            const m = healthScript.mapAppStressStatus;
+            assert.strictEqual(m('NORMAL'), 'Normal');
+            assert.strictEqual(m('MODERATE'), 'Moderate Stress');
+            assert.strictEqual(m('HIGH'), 'High Stress');
+            assert.strictEqual(m('HIGH_STRESS'), 'High Stress', 'Separator-insensitive');
+            assert.strictEqual(m(null), '-');
+            assert.strictEqual(m('SOMETHING'), '-', 'Unknown values are not bucketed');
+
+            const c = healthScript.compareHealthToApp;
+            assert.strictEqual(c('Normal', 'Normal'), 'Match');
+            assert.strictEqual(c('Normal', 'High Stress'), 'Mismatch');
+            assert.strictEqual(c('-', 'Normal'), '-', 'Missing on our side is not a mismatch');
+            assert.strictEqual(c('Normal', '-'), '-', 'Missing on the app side is not a mismatch');
+
+            assert.strictEqual(healthScript.appMetricTypeFor('greenness'), 'VIGOR');
+            assert.strictEqual(healthScript.appMetricTypeFor('water'), 'WATER_STATUS');
+
+            const ci = healthScript.compareIndicatorToApp;
+            assert.strictEqual(ci('Optimal', { status: 'optimal' }), 'Match');
+            assert.strictEqual(ci('Optimal', { status: 'critical' }), 'Mismatch');
+            assert.strictEqual(ci('Optimal', null), '-');
+        }
+    },
+    {
+        name: 'extractAppPlotSummary against the REAL plot-summary payload',
+        fn: () => {
+            const payload = {
+                card: {
+                    croppableAreaId: 6008401, captureDateTime: '2026-12-17T00:00:00Z',
+                    cropHealthTierName: 'Normal', stressStatus: 'NORMAL',
+                    areaSeverity: 2.75, trend: 'IMPROVING', criticalScore: 0,
+                    metrics: [
+                        { metricType: 'VIGOR', captureDateTime: '2026-12-17T00:00:00Z', provider: 'planet',
+                          cloudPercentage: 0.0, metricStatus: 'optimal',
+                          cropMetricsData: { moderateVigor: 11.43, lowVigor: 0.0, normalVigor: 88.57 },
+                          normalizedSeverity: 5.72, fallback: null },
+                        { metricType: 'NUTRITION', captureDateTime: '2026-12-17T00:00:00Z', provider: 'planet',
+                          metricStatus: 'optimal', normalizedSeverity: 0.0, fallback: null },
+                        { metricType: 'WATER_STATUS', captureDateTime: '2026-12-16T00:00:00Z', provider: 'sentinel2',
+                          metricStatus: 'optimal', normalizedSeverity: 2.54, fallback: null },
+                        { metricType: 'GERMINATION', captureDateTime: '2026-12-16T00:00:00Z', provider: 'sentinel2',
+                          metricStatus: 'subOptimal', normalizedSeverity: null, fallback: true }
+                    ]
+                },
+                previousStressStatus: 'MODERATE', previousCaptureDateTime: '2026-12-16T00:00:00Z',
+                cropStageName: 'Tuber Initiation',
+                harvestWindowStartDate: '2027-01-17', harvestWindowEndDate: '2027-01-21'
+            };
+            const a = healthScript.extractAppPlotSummary(payload);
+            assert.strictEqual(a.overall, 'Normal');
+            assert.strictEqual(a.trend, 'IMPROVING');
+            assert.strictEqual(a.criticalScore, 0);
+            assert.strictEqual(a.previousStatus, 'Moderate Stress');
+            assert.strictEqual(a.cropStageName, 'Tuber Initiation');
+            assert.strictEqual(a.metrics.VIGOR.provider, 'planet');
+            assert.strictEqual(a.metrics.WATER_STATUS.provider, 'sentinel2', 'Water comes from Sentinel');
+            assert.strictEqual(a.metrics.GERMINATION.fallback, true, 'Carried-over metric is flagged');
+            assert.strictEqual(a.metrics.VIGOR.fallback, false, 'null fallback is not true');
+
+            // Our computed Overall for the same plot agrees with the app
+            assert.strictEqual(healthScript.compareHealthToApp('Normal', a.overall), 'Match');
+
+            assert.strictEqual(healthScript.extractAppPlotSummary(null), null);
+            const empty = healthScript.extractAppPlotSummary({ card: null });
+            assert.strictEqual(empty.overall, '-');
+        }
+    },
+    {
+        name: 'buildHealthHistory + computeHealthTrend (carry-forward across observations)',
+        fn: () => {
+            const rec = (date, provider, vigor, nutrition, water) => {
+                const m = {};
+                if (vigor) m.overallCropVigor = vigor;
+                if (nutrition) m.overallCropNutrition = nutrition;
+                if (water) m.overallCropWaterStatus = water;
+                return { capturedDateTime: date, provider: provider, metrics: { cropMetrics: [m], errorCodes: {} } };
+            };
+
+            const records = [
+                rec('2026-12-10T00:00:00Z', 'sentinel2', 'optimal', 'optimal', 'optimal'),
+                rec('2026-12-14T00:00:00Z', 'planet', 'subOptimal', 'optimal', null),
+                rec('2026-12-16T00:00:00Z', 'sentinel2', 'optimal', 'optimal', 'critical')
+            ];
+            const h = healthScript.buildHealthHistory(records, null, 6);
+
+            assert.strictEqual(h.length, 3, 'One entry per capture day');
+            assert.strictEqual(h[0].day, '2026-12-16', 'Newest first');
+            assert.strictEqual(h[0].status, 'High Stress', 'Critical water -> High Stress');
+            assert.strictEqual(h[0].criticalCount, 1);
+
+            assert.strictEqual(h[1].day, '2026-12-14');
+            assert.strictEqual(h[1].status, 'Moderate Stress', 'subOptimal vigor -> Moderate');
+            assert.strictEqual(h[1].water, 'Optimal', 'Water carried forward from 10-Dec (Planet has none)');
+            assert.deepStrictEqual(h[1].fallbacks, ['water']);
+
+            assert.strictEqual(h[2].status, 'Normal');
+
+            // Trend compares the two most recent observations
+            assert.strictEqual(healthScript.computeHealthTrend(h), 'Deteriorating', 'Moderate -> High');
+            assert.strictEqual(healthScript.computeHealthTrend([{ status: 'Normal' }, { status: 'High Stress' }]), 'Improving');
+            assert.strictEqual(healthScript.computeHealthTrend([{ status: 'Normal' }, { status: 'Normal' }]), 'Stable');
+            assert.strictEqual(healthScript.computeHealthTrend([{ status: 'Normal' }]), '-', 'One observation -> no trend');
+            assert.strictEqual(healthScript.computeHealthTrend([]), '-');
+
+            // CMK and metric-less records are skipped
+            const noisy = records.concat([
+                { capturedDateTime: '2026-12-17T00:00:00Z', provider: 'planet',
+                  metrics: { cropMetrics: [], errorCodes: { boundaryMetrics: 'cmk' } } }
+            ]);
+            assert.strictEqual(healthScript.buildHealthHistory(noisy, null, 6).length, 3, 'CMK day is not an observation');
+            assert.deepStrictEqual(healthScript.buildHealthHistory(null, null, 6), []);
+
+            // The limit keeps only the most recent N observations
+            assert.strictEqual(healthScript.buildHealthHistory(records, null, 2).length, 2);
+        }
+    },
+    {
+        name: 'getSeverityBreakdown / getDrivingIndicator / getCriticalIndicators',
+        fn: () => {
+            healthScript.applyHealthDisplayMode('cropMetricsV2');
+            const V2 = 'cropMetricsV2';
+            const plot = (name, vigor, nutrition, water) => ({
+                plotName: name, inGerminationWindow: 'No',
+                planetV2Date: '-', sentinelV2Date: '2026-12-16T00:00:00Z',
+                sentinelVigor: vigor, sentinelNutrition: nutrition, sentinelWaterStatus: water
+            });
+
+            const rows = [
+                plot('allCritical', 'critical', 'critical', 'critical'),
+                plot('twoCritical', 'critical', 'critical', 'optimal'),
+                plot('waterCritical', 'optimal', 'optimal', 'critical'),
+                plot('moderate', 'subOptimal', 'optimal', 'optimal'),
+                plot('normal', 'optimal', 'optimal', 'optimal')
+            ];
+            healthScript.decorateOverallHealth(rows, V2, false);
+
+            assert.deepStrictEqual(rows.map(r => r.overallHealth),
+                ['High Stress', 'High Stress', 'High Stress', 'Moderate Stress', 'Normal']);
+
+            const sev = healthScript.getSeverityBreakdown(rows, V2);
+            assert.strictEqual(sev.three, 1, 'One plot with 3 critical indicators');
+            assert.strictEqual(sev.two, 1);
+            assert.strictEqual(sev.one, 1);
+            assert.strictEqual(sev.total, 3, 'Only High Stress plots are broken down');
+
+            assert.deepStrictEqual(healthScript.getCriticalIndicators(rows[2], V2), ['water']);
+            assert.deepStrictEqual(healthScript.getSubOptimalIndicators(rows[3], V2), ['greenness']);
+            assert.deepStrictEqual(healthScript.getCriticalIndicators(rows[4], V2), []);
+
+            // greenness/nitrogen/water are critical on 2/2/2 High Stress plots -> first wins the tie
+            const driver = healthScript.getDrivingIndicator(rows, V2);
+            assert.ok(['greenness', 'nitrogen', 'water'].indexOf(driver.type) !== -1);
+            assert.strictEqual(driver.plots, 2);
+            assert.strictEqual(driver.pct, 67, '2 of 3 High Stress plots');
+
+            // With no High Stress plots it falls back to Sub-Optimal on Moderate plots
+            const mild = [plot('m1', 'optimal', 'optimal', 'subOptimal')];
+            healthScript.decorateOverallHealth(mild, V2, false);
+            const mildDriver = healthScript.getDrivingIndicator(mild, V2);
+            assert.strictEqual(mildDriver.type, 'water');
+            assert.strictEqual(mildDriver.pct, 100);
+
+            // Nothing stressed -> no driver
+            const calm = [plot('c1', 'optimal', 'optimal', 'optimal')];
+            healthScript.decorateOverallHealth(calm, V2, false);
+            assert.strictEqual(healthScript.getDrivingIndicator(calm, V2).type, null);
+            assert.strictEqual(healthScript.getDrivingIndicator(rows, 'legacy').type, null, 'Non-V2 modes have no driver');
+
+            const trendSummary = healthScript.summarizeHealthTrend([
+                { healthTrend: 'Improving' }, { healthTrend: 'Deteriorating' },
+                { healthTrend: 'Stable' }, { healthTrend: '-' }
+            ]);
+            assert.deepStrictEqual(trendSummary, { improving: 1, deteriorating: 1, stable: 1, unknown: 1 });
+
+            healthScript.applyHealthDisplayMode('legacy');
+        }
+    },
+    {
+        name: 'summarizeAppComparison (match tally ignores plots with no card)',
+        fn: () => {
+            const rows = [
+                { overallHealth: 'Normal', appSummary: { overall: 'Normal' } },
+                { overallHealth: 'Normal', appSummary: { overall: 'High Stress' } },
+                { overallHealth: '-', appSummary: { overall: 'Normal' } },
+                { overallHealth: 'Normal', appSummary: null }
+            ];
+            const c = healthScript.summarizeAppComparison(rows, 'cropMetricsV2');
+            assert.strictEqual(c.total, 3, 'Plots with no app card are not counted at all');
+            assert.strictEqual(c.match, 1);
+            assert.strictEqual(c.mismatch, 1);
+            assert.strictEqual(c.notComparable, 1);
         }
     }
 ];

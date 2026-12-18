@@ -485,7 +485,300 @@ function getHealthTypeLabel(type, mode) {
     return type === 'greenness' ? 'Greenness' : (type === 'nitrogen' ? 'Nutrient' : 'Water Stress');
 }
 
-/** Stamps overallHealth / overallDate / overallSource onto each result before rendering. */
+/* ---------------------------------------------------------------------------
+ * Phase 2 analytics: observation history, trend, severity breakdown,
+ * driving indicator and affected indicators.
+ * ------------------------------------------------------------------------- */
+
+var HEALTH_SEVERITY_RANK = { 'Normal': 0, 'Moderate Stress': 1, 'High Stress': 2 };
+
+/**
+ * Per-observation Overall history, newest first, from the V2 record set.
+ * Records are grouped by capture DAY; within a day Crop Vigor / Crop Nutrition prefer
+ * Planet and Crop Water Status is Sentinel-only. A metric missing on a given day is
+ * CARRIED FORWARD from the most recent earlier day that had it — which is what the
+ * app's `fallback: true` flag represents on its own card.
+ */
+function buildHealthHistory(v2Records, harvestDateObj, limit) {
+    const max = limit || 6;
+    if (!Array.isArray(v2Records) || v2Records.length === 0) return [];
+
+    const valid = v2Records.filter(r => {
+        const b = r.metrics?.errorCodes?.boundaryMetrics;
+        if (b === 'discarded' || b === 'cmk') return false;
+        if (!(r.metrics && r.metrics.cropMetrics && r.metrics.cropMetrics[0])) return false;
+        if (harvestDateObj && r.capturedDateTime) {
+            const d = new Date(r.capturedDateTime);
+            if (!isNaN(d.getTime()) && d.getTime() > harvestDateObj.getTime()) return false;
+        }
+        return true;
+    });
+    if (valid.length === 0) return [];
+
+    // Oldest first so carry-forward can accumulate
+    valid.sort((a, b) => new Date(a.capturedDateTime).getTime() - new Date(b.capturedDateTime).getTime());
+
+    const dayKeyOf = (r) => {
+        const d = new Date(r.capturedDateTime);
+        return isNaN(d.getTime()) ? '' : d.toISOString().slice(0, 10);
+    };
+
+    const days = [];
+    const byDay = {};
+    valid.forEach(r => {
+        const k = dayKeyOf(r);
+        if (!k) return;
+        if (!byDay[k]) { byDay[k] = []; days.push(k); }
+        byDay[k].push(r);
+    });
+
+    let carry = { vigor: '-', nutrition: '-', water: '-' };
+    const history = [];
+
+    days.forEach(day => {
+        const recs = byDay[day];
+        const planet = recs.find(r => r.provider === 'planet');
+        const sentinel = recs.find(r => r.provider === 'sentinel2' || r.provider === 'sentinel');
+
+        const readFrom = (rec, key) => {
+            if (!rec) return '-';
+            const m = rec.metrics.cropMetrics[0];
+            return (m && m[key] !== undefined && m[key] !== null) ? m[key] : '-';
+        };
+
+        let vigor = readFrom(planet, 'overallCropVigor');
+        if (vigor === '-') vigor = readFrom(sentinel, 'overallCropVigor');
+        let nutrition = readFrom(planet, 'overallCropNutrition');
+        if (nutrition === '-') nutrition = readFrom(sentinel, 'overallCropNutrition');
+        const water = readFrom(sentinel, 'overallCropWaterStatus');
+
+        const fallbacks = [];
+        if (vigor === '-') { vigor = carry.vigor; if (vigor !== '-') fallbacks.push('vigor'); }
+        if (nutrition === '-') { nutrition = carry.nutrition; if (nutrition !== '-') fallbacks.push('nutrition'); }
+        let waterVal = water;
+        if (waterVal === '-') { waterVal = carry.water; if (waterVal !== '-') fallbacks.push('water'); }
+        carry = { vigor: vigor, nutrition: nutrition, water: waterVal };
+
+        const statuses = [vigor, nutrition, waterVal].map(formatCropMetricStatus);
+        history.push({
+            date: recs[recs.length - 1].capturedDateTime,
+            day: day,
+            status: getOverallHealthStatus(statuses),
+            vigor: formatCropMetricStatus(vigor),
+            nutrition: formatCropMetricStatus(nutrition),
+            water: formatCropMetricStatus(waterVal),
+            criticalCount: statuses.filter(st => st === 'Critical').length,
+            fallbacks: fallbacks
+        });
+    });
+
+    return history.reverse().slice(0, max);
+}
+
+/**
+ * Improving / Deteriorating / Stable, from the two most recent observations.
+ * Lower severity than the previous observation is an improvement.
+ */
+function computeHealthTrend(history) {
+    if (!Array.isArray(history) || history.length < 2) return '-';
+    const cur = HEALTH_SEVERITY_RANK[history[0].status];
+    const prev = HEALTH_SEVERITY_RANK[history[1].status];
+    if (cur === undefined || prev === undefined) return '-';
+    if (cur < prev) return 'Improving';
+    if (cur > prev) return 'Deteriorating';
+    return 'Stable';
+}
+
+function getHealthTrendColor(trend) {
+    if (trend === 'Improving') return '#10b981';
+    if (trend === 'Deteriorating') return '#ef4444';
+    if (trend === 'Stable') return 'var(--text-secondary)';
+    return 'var(--text-secondary)';
+}
+
+function getHealthTrendIcon(trend) {
+    if (trend === 'Improving') return '↗';
+    if (trend === 'Deteriorating') return '↘';
+    if (trend === 'Stable') return '→';
+    return '·';
+}
+
+/** The indicator types currently at a given status for one plot. */
+function getIndicatorsAtStatus(res, mode, wanted) {
+    if (!res || mode !== HEALTH_MODE_V2) return [];
+    return ['greenness', 'nitrogen', 'water'].filter(t => getHealthMetricForPlot(res, t, mode).status === wanted);
+}
+
+function getCriticalIndicators(res, mode) { return getIndicatorsAtStatus(res, mode, 'Critical'); }
+function getSubOptimalIndicators(res, mode) { return getIndicatorsAtStatus(res, mode, 'Sub-Optimal'); }
+
+/**
+ * High Stress plots bucketed by how many indicators are Critical (1 / 2 / 3),
+ * mirroring the app's Severity Breakdown.
+ */
+function getSeverityBreakdown(results, mode) {
+    const out = { one: 0, two: 0, three: 0, total: 0 };
+    if (!Array.isArray(results)) return out;
+    results.forEach(res => {
+        if (res.overallHealth !== 'High Stress') return;
+        out.total++;
+        const n = getCriticalIndicators(res, mode).length;
+        if (n >= 3) out.three++;
+        else if (n === 2) out.two++;
+        else if (n === 1) out.one++;
+    });
+    return out;
+}
+
+/**
+ * Which indicator drives the most stressed plots. Critical indicators on High Stress
+ * plots are counted first; if there are none, Sub-Optimal indicators on Moderate
+ * Stress plots are used instead, so the card still says something useful.
+ */
+function getDrivingIndicator(results, mode) {
+    const none = { type: null, label: '-', plots: 0, pct: 0, basis: '-' };
+    if (!Array.isArray(results) || mode !== HEALTH_MODE_V2) return none;
+
+    const tally = (plots, picker) => {
+        const counts = { greenness: 0, nitrogen: 0, water: 0 };
+        plots.forEach(res => picker(res).forEach(t => { counts[t]++; }));
+        const best = Object.keys(counts).reduce((a, b) => counts[b] > counts[a] ? b : a, 'greenness');
+        return counts[best] > 0 ? { type: best, plots: counts[best] } : null;
+    };
+
+    const high = results.filter(r => r.overallHealth === 'High Stress');
+    let hit = tally(high, r => getCriticalIndicators(r, mode));
+    let basis = 'Critical indicators on High Stress plots';
+    let pool = high;
+
+    if (!hit) {
+        const moderate = results.filter(r => r.overallHealth === 'Moderate Stress');
+        hit = tally(moderate, r => getSubOptimalIndicators(r, mode));
+        basis = 'Sub-Optimal indicators on Moderate Stress plots';
+        pool = moderate;
+    }
+    if (!hit) return none;
+
+    return {
+        type: hit.type,
+        label: getHealthTypeLabel(hit.type, mode),
+        plots: hit.plots,
+        pct: pool.length > 0 ? Math.round((hit.plots / pool.length) * 100) : 0,
+        basis: basis
+    };
+}
+
+/** Improving / Deteriorating / Stable counts across plots. */
+function summarizeHealthTrend(results) {
+    const out = { improving: 0, deteriorating: 0, stable: 0, unknown: 0 };
+    if (!Array.isArray(results)) return out;
+    results.forEach(res => {
+        const t = res.healthTrend || '-';
+        if (t === 'Improving') out.improving++;
+        else if (t === 'Deteriorating') out.deteriorating++;
+        else if (t === 'Stable') out.stable++;
+        else out.unknown++;
+    });
+    return out;
+}
+
+/* ---------------------------------------------------------------------------
+ * App comparison layer: the analytics plot-summary card, shown side by side with
+ * our own computation so mismatches are visible without leaving the dashboard.
+ * Read-only — it never feeds our KPIs.
+ * ------------------------------------------------------------------------- */
+
+/** `stressStatus` / `cropHealthTierName` mapped onto our Overall scale. */
+function mapAppStressStatus(val) {
+    if (val === undefined || val === null || val === '') return '-';
+    const v = String(val).toUpperCase().trim().replace(/[\s_-]/g, '');
+    if (v === 'NORMAL') return 'Normal';
+    if (v === 'MODERATE' || v === 'MODERATESTRESS') return 'Moderate Stress';
+    if (v === 'HIGH' || v === 'HIGHSTRESS') return 'High Stress';
+    return '-';
+}
+
+/** Our card type -> the app's metricType. */
+function appMetricTypeFor(type) {
+    if (type === 'greenness') return 'VIGOR';
+    if (type === 'nitrogen') return 'NUTRITION';
+    if (type === 'water') return 'WATER_STATUS';
+    if (type === 'germination') return 'GERMINATION';
+    return null;
+}
+
+/** Flattens the plot-summary payload into the fields the base table renders. */
+function extractAppPlotSummary(json) {
+    if (!json || typeof json !== 'object') return null;
+    const card = json.card || null;
+    const metrics = {};
+    if (card && Array.isArray(card.metrics)) {
+        card.metrics.forEach(m => {
+            if (!m || !m.metricType) return;
+            metrics[m.metricType] = {
+                status: m.metricStatus || '-',
+                provider: m.provider || '-',
+                date: m.captureDateTime || '-',
+                pct: m.cropMetricsData || null,
+                normalizedSeverity: (m.normalizedSeverity === undefined || m.normalizedSeverity === null) ? '-' : m.normalizedSeverity,
+                cloudPercentage: (m.cloudPercentage === undefined || m.cloudPercentage === null) ? '-' : m.cloudPercentage,
+                // true when the metric was carried over from an older health card
+                fallback: m.fallback === true
+            };
+        });
+    }
+    return {
+        overall: mapAppStressStatus(card && (card.stressStatus || card.cropHealthTierName)),
+        overallRaw: card ? (card.stressStatus || '-') : '-',
+        tierName: card ? (card.cropHealthTierName || '-') : '-',
+        captureDate: card ? (card.captureDateTime || '-') : '-',
+        trend: card ? (card.trend || '-') : '-',
+        criticalScore: (card && card.criticalScore !== undefined && card.criticalScore !== null) ? card.criticalScore : '-',
+        areaSeverity: (card && card.areaSeverity !== undefined && card.areaSeverity !== null) ? card.areaSeverity : '-',
+        previousStatus: mapAppStressStatus(json.previousStressStatus),
+        previousDate: json.previousCaptureDateTime || '-',
+        cropStageName: json.cropStageName || '-',
+        harvestWindowStartDate: json.harvestWindowStartDate || '-',
+        harvestWindowEndDate: json.harvestWindowEndDate || '-',
+        metrics: metrics
+    };
+}
+
+/**
+ * Compares our Overall Crop Health with the app's. Returns 'Match', 'Mismatch', or
+ * '-' when either side has nothing to compare (never counted as a mismatch).
+ */
+function compareHealthToApp(ourOverall, appOverall) {
+    const a = (ourOverall && ourOverall !== '-') ? ourOverall : null;
+    const b = (appOverall && appOverall !== '-') ? appOverall : null;
+    if (!a || !b) return '-';
+    return a === b ? 'Match' : 'Mismatch';
+}
+
+/** Per-indicator agreement: our status vs the app's metricStatus for the same metric. */
+function compareIndicatorToApp(ourStatus, appMetric) {
+    if (!appMetric || !appMetric.status || appMetric.status === '-') return '-';
+    const appStatus = formatCropMetricStatus(appMetric.status);
+    if (!ourStatus || ourStatus === '-' || appStatus === '-') return '-';
+    return ourStatus === appStatus ? 'Match' : 'Mismatch';
+}
+
+/** Tally of Match / Mismatch / not-comparable across the rendered rows. */
+function summarizeAppComparison(results, mode) {
+    const out = { match: 0, mismatch: 0, notComparable: 0, total: 0 };
+    if (!Array.isArray(results)) return out;
+    results.forEach(res => {
+        if (!res.appSummary) return;
+        out.total++;
+        const v = compareHealthToApp(res.overallHealth, res.appSummary.overall);
+        if (v === 'Match') out.match++;
+        else if (v === 'Mismatch') out.mismatch++;
+        else out.notComparable++;
+    });
+    return out;
+}
+
+/** Stamps overallHealth / overallDate / overallSource / healthTrend before rendering. */
 function decorateOverallHealth(results, mode, germinationLoaded) {
     if (!Array.isArray(results)) return results;
     results.forEach(res => {
@@ -493,6 +786,7 @@ function decorateOverallHealth(results, mode, germinationLoaded) {
         res.overallHealth = o.status;
         res.overallDate = o.date;
         res.overallSource = o.source;
+        res.healthTrend = (mode === HEALTH_MODE_V2) ? computeHealthTrend(res.healthHistory) : '-';
     });
     return results;
 }
@@ -817,6 +1111,18 @@ async function handleLoadHealthData() {
                 ? `${satBase}/api/user-aggregate/satellite-v2?environment=${encodeURIComponent(currentEnvironment)}&sortBy=capturedDateTime&orderBy=ASC&size=1000&caIds=${plot.caId}`
                 : `${satBase}/services/farm/api/plot-risk/v2/satellite?sortBy=capturedDateTime&orderBy=ASC&size=1000&caIds=${plot.caId}`;
 
+            // App plot-summary card (comparison only — never feeds our KPIs)
+            const loadAppCheckbox = document.getElementById('health-load-app-summary-checkbox');
+            const shouldLoadApp = !!(loadAppCheckbox && loadAppCheckbox.checked);
+            const appUrl = `${baseUrl}/api/user-aggregate/crop-health-summary?environment=${encodeURIComponent(currentEnvironment)}&caId=${encodeURIComponent(plot.caId)}`;
+            let appSummary = null;
+            const appPromise = shouldLoadApp
+                ? fetch(appUrl, { headers: { 'Authorization': `Bearer ${authToken}`, 'ngrok-skip-browser-warning': 'true' } })
+                    .then(r => (r.ok && r.status !== 204) ? r.json() : null)
+                    .then(j => { appSummary = extractAppPlotSummary(j); })
+                    .catch(e => { console.error(`[Health Compare] Plot ${plot.caId}: plot-summary fetch failed`, e); })
+                : Promise.resolve();
+
             let satV2Records = null;
             const satV2Promise = shouldLoadV2
                 ? fetch(satV2Url, { headers: { 'Authorization': `Bearer ${authToken}`, 'ngrok-skip-browser-warning': 'true' } })
@@ -864,7 +1170,7 @@ async function handleLoadHealthData() {
             }
 
             // Handle Satellite
-            await satV2Promise;
+            await Promise.all([satV2Promise, appPromise]);
 
             let satResult = null;
             if (satResp.ok) {
@@ -973,6 +1279,8 @@ async function handleLoadHealthData() {
                 harvestedDate: formatDate(rawHarvestDate),
                 isPreGermination: satResult?.preGermination || '-',
                 metricsShape: satResult?.metricsShape || 'none',
+                appSummary: appSummary,
+                healthHistory: buildHealthHistory(satV2Records, harvestDateObj, 6),
                 isPreGerminationV2: satResult?.preGerminationV2 || '-',
                 // --- Satellite: latest Planet ---
                 planetDate: pd ? pd.date : '-',
@@ -1210,6 +1518,7 @@ function renderHealthKPIDashboard(results) {
     if (mode === HEALTH_MODE_V2) {
         if (overallCard) overallCard.classList.remove('hidden');
         renderHealthCategoryKPI('overall', kpiResults);
+        renderHealthStressPanel(kpiResults, mode);
     } else if (overallCard) {
         overallCard.classList.add('hidden');
     }
@@ -1223,11 +1532,11 @@ function renderHealthKPIDashboard(results) {
 
     if (showGermination) {
         if (germinationCard) germinationCard.classList.remove('hidden');
-        if (grid) grid.style.gridTemplateColumns = 'repeat(2, 1fr)';
+        if (grid) grid.style.gridTemplateColumns = 'repeat(2, minmax(0, 1fr))';
         renderHealthCategoryKPI('germination', kpiResults);
     } else {
         if (germinationCard) germinationCard.classList.add('hidden');
-        if (grid) grid.style.gridTemplateColumns = 'repeat(3, 1fr)';
+        if (grid) grid.style.gridTemplateColumns = 'repeat(3, minmax(0, 1fr))';
     }
 
     // Also ensure the base detail table is updated if it's currently visible
@@ -1544,6 +1853,68 @@ function renderHealthCategoryKPI(type, results) {
 }
 
 /**
+ * Severity Breakdown / Trend / Driving Indicator panel beside the Overall donut,
+ * mirroring the application's Plot Health Summary.
+ */
+function renderHealthStressPanel(results, mode) {
+    const el = document.getElementById('health-stress-panel');
+    if (!el) return;
+
+    const sev = getSeverityBreakdown(results, mode);
+    const trend = summarizeHealthTrend(results);
+    const driver = getDrivingIndicator(results, mode);
+    const highCount = results.filter(r => r.overallHealth === 'High Stress').length;
+
+    const sevCell = (count, label, color) => `
+        <div style="flex: 1; min-width: 120px;">
+            <div style="font-size: 1.5rem; font-weight: 700; color: var(--text-primary);">${String(count).padStart(2, '0')}
+                <span style="font-size: 0.75rem; font-weight: 500; color: var(--text-secondary);">Plots</span></div>
+            <div style="font-size: 0.78rem; color: var(--text-secondary); display: flex; align-items: center; gap: 0.35rem;">
+                <span style="width: 9px; height: 9px; border-radius: 50%; background: ${color}; display: inline-block;"></span>${label}
+            </div>
+        </div>`;
+
+    const trendCell = (count, label, color, icon) => `
+        <div style="flex: 1; min-width: 120px;">
+            <div style="font-size: 1.5rem; font-weight: 700; color: var(--text-primary);">${String(count).padStart(2, '0')}
+                <span style="font-size: 0.75rem; font-weight: 500; color: var(--text-secondary);">Plots</span></div>
+            <div style="font-size: 0.78rem; color: ${color};">${icon} ${label}</div>
+        </div>`;
+
+    el.innerHTML = `
+        <div style="border-bottom: 1px solid var(--border-color); padding-bottom: 0.9rem; margin-bottom: 0.9rem;">
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.6rem;">
+                <span style="font-weight: 700; color: #ef4444; font-size: 0.95rem;"><i class="fas fa-circle-exclamation"></i> High Stress Plots</span>
+                <span style="font-weight: 700; color: var(--text-primary);">${String(highCount).padStart(2, '0')} Plots</span>
+            </div>
+            <div style="font-size: 0.75rem; color: var(--text-secondary); font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 0.5rem;">Severity Breakdown</div>
+            <div style="display: flex; gap: 1rem; flex-wrap: wrap;">
+                ${sevCell(sev.three, '3 indicators Critical', '#7f1d1d')}
+                ${sevCell(sev.two, '2 indicators Critical', '#c2410c')}
+                ${sevCell(sev.one, '1 indicator Critical', '#f97316')}
+            </div>
+        </div>
+
+        <div style="border-bottom: 1px solid var(--border-color); padding-bottom: 0.9rem; margin-bottom: 0.9rem;">
+            <div style="font-size: 0.75rem; color: var(--text-secondary); font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 0.5rem;">
+                <i class="fas fa-arrow-trend-up"></i> Trend (vs previous observation)
+            </div>
+            <div style="display: flex; gap: 1rem; flex-wrap: wrap;">
+                ${trendCell(trend.improving, 'Improving', '#10b981', '↗')}
+                ${trendCell(trend.deteriorating, 'Deteriorating', '#ef4444', '↘')}
+                ${trendCell(trend.stable, 'Stable', 'var(--text-secondary)', '→')}
+            </div>
+        </div>
+
+        <div style="font-size: 0.85rem; color: var(--text-primary); line-height: 1.6;">
+            ${driver.type
+                ? `<i class="fas fa-droplet" style="color:#06b6d4;"></i> <strong>${driver.label}</strong> is the driving indicator, affecting <strong>${String(driver.plots).padStart(2, '0')} plot(s)</strong> (${driver.pct}%)<div style="font-size: 0.72rem; color: var(--text-secondary); font-style: italic;">${driver.basis}</div>`
+                : '<span style="color: var(--text-secondary);">No stressed plots — no driving indicator.</span>'}
+        </div>
+    `;
+}
+
+/**
  * Unified Drill-down (now filters base details table instead of separate layout)
  */
 function showHealthDrillDown(metric, status, plots) {
@@ -1597,6 +1968,8 @@ function renderHealthSatelliteTable(results) {
     const loadGermCheckboxEl = document.getElementById('health-load-germination-checkbox');
     const showGermination = mode !== HEALTH_MODE_RAW && loadGermCheckboxEl && loadGermCheckboxEl.checked;
     const isV2 = mode === HEALTH_MODE_V2;
+    const showApp = !!document.getElementById('health-load-app-summary-checkbox')?.checked;
+    const mismatchOnly = !!document.getElementById('health-mismatch-only')?.checked;
     if (!container) return;
 
     // Overall Crop Health is derived at render time — stamp it before anything filters on it
@@ -1644,7 +2017,13 @@ function renderHealthSatelliteTable(results) {
         });
     }
 
-    const displayResults = hideHarvested ? filteredResults.filter(r => r.isHarvested !== 'Yes') : filteredResults;
+    let displayResults = hideHarvested ? filteredResults.filter(r => r.isHarvested !== 'Yes') : filteredResults;
+
+    // Overall must be stamped before the comparison filter/banner can use it
+    decorateOverallHealth(displayResults, mode, !!showGermination);
+    if (showApp && mismatchOnly) {
+        displayResults = displayResults.filter(r => compareHealthToApp(r.overallHealth, r.appSummary && r.appSummary.overall) === 'Mismatch');
+    }
 
     let filterBannerHtml = '';
     if (activeHealthFilter) {
@@ -1670,6 +2049,25 @@ function renderHealthSatelliteTable(results) {
         `;
     }
 
+    // Comparison banner: how many of our Overall verdicts agree with the app's
+    if (showApp) {
+        const cmp = summarizeAppComparison(hideHarvested ? filteredResults.filter(r => r.isHarvested !== 'Yes') : filteredResults, mode);
+        const mismatchColor = cmp.mismatch > 0 ? '#ef4444' : '#10b981';
+        filterBannerHtml += `
+            <div style="display: flex; justify-content: space-between; align-items: center; background: rgba(168, 85, 247, 0.08); border: 1px solid rgba(168, 85, 247, 0.25); border-radius: 6px; padding: 0.5rem 1rem; margin-bottom: 1rem;">
+                <span style="font-size: 0.85rem; color: var(--text-primary); font-weight: 500;">
+                    App comparison — Overall match: <strong style="color: #10b981;">${cmp.match}/${cmp.total}</strong>
+                    &nbsp;·&nbsp; Mismatches: <strong style="color: ${mismatchColor};">${cmp.mismatch}</strong>
+                    &nbsp;·&nbsp; Not comparable: <strong style="color: var(--text-secondary);">${cmp.notComparable}</strong>
+                </span>
+                <label style="display: flex; align-items: center; gap: 0.4rem; font-size: 0.8rem; color: var(--text-primary); cursor: pointer; font-weight: 600;">
+                    <input type="checkbox" id="health-mismatch-only" ${mismatchOnly ? 'checked' : ''} onchange="handleHealthBaseTableToggleChange()">
+                    <span>Show mismatches only</span>
+                </label>
+            </div>
+        `;
+    }
+
     if (displayResults.length === 0) {
         container.innerHTML = filterBannerHtml + '<p style="text-align: center; padding: 2rem; color: var(--text-secondary);">No plots matching the active filter.</p>';
         return;
@@ -1685,6 +2083,10 @@ function renderHealthSatelliteTable(results) {
                         <tr style="background: rgba(6, 182, 212, 0.1); text-align: left;">
                             ${th('Plot Name')}
                             ${isV2 ? th('Overall Health') : ''}
+                            ${isV2 ? th('Trend') : ''}
+                            ${isV2 ? th('Affected Indicators') : ''}
+                            ${showApp ? th('App (API)') : ''}
+                            ${showApp ? th('Match') : ''}
                             ${th(getHealthTypeLabel('greenness', mode) + ' (P / S)')}
                             ${th(getHealthTypeLabel('nitrogen', mode) + ' (P / S)')}
                             ${th(getHealthTypeLabel('water', mode) + ' (Sentinel)')}
@@ -1845,10 +2247,78 @@ function renderHealthSatelliteTable(results) {
             `;
         }
 
+        // --- Trend + Affected Indicators (V2 only) ---
+        let trendCellHtml = '', affectedCellHtml = '';
+        if (isV2) {
+            const tr = res.healthTrend || '-';
+            const hist = Array.isArray(res.healthHistory) ? res.healthHistory : [];
+            const histTip = hist.length
+                ? hist.map(h => `${formatCellDate(h.date)}: ${h.status}${h.fallbacks && h.fallbacks.length ? ' (carried: ' + h.fallbacks.join(', ') + ')' : ''}`).join('\n')
+                : 'No V2 observation history';
+            trendCellHtml = `
+                <td style="padding: 0.75rem;" title="${histTip}">
+                    <div style="font-size: 0.82rem; font-weight: 700; color: ${getHealthTrendColor(tr)};">${getHealthTrendIcon(tr)} ${tr}</div>
+                    <div style="font-size: 0.68rem; color: var(--text-secondary); margin-top: 0.2rem;">${hist.length} obs</div>
+                </td>
+            `;
+
+            const crit = getCriticalIndicators(res, mode);
+            const sub = getSubOptimalIndicators(res, mode);
+            const chip = (t, color) => `<span style="display: inline-block; font-size: 0.68rem; font-weight: 700; padding: 1px 5px; margin: 1px 2px 1px 0; border-radius: 3px; background: ${color}22; color: ${color}; border: 1px solid ${color}55;">${getHealthTypeLabel(t, mode)}</span>`;
+            const chips = crit.map(t => chip(t, '#ef4444')).join('') + sub.map(t => chip(t, '#f59e0b')).join('');
+            affectedCellHtml = `<td style="padding: 0.75rem;">${chips || '<span style="color: var(--text-secondary);">-</span>'}</td>`;
+        }
+
+        // --- App (API) comparison cells ---
+        let appCellHtml = '', matchCellHtml = '';
+        if (showApp) {
+            const a = res.appSummary;
+            if (!a) {
+                appCellHtml = `<td style="padding: 0.75rem; color: var(--text-secondary); font-size: 0.78rem;">No card</td>`;
+                matchCellHtml = `<td style="padding: 0.75rem; color: var(--text-secondary);">-</td>`;
+            } else {
+                const metricLine = (label, key) => {
+                    const m = a.metrics[key];
+                    if (!m) return `<div style="font-size: 0.72rem; color: var(--text-secondary);">${label}: -</div>`;
+                    const st = formatCropMetricStatus(m.status);
+                    const col = key === 'GERMINATION' ? getGerminationColor(formatGerminationStatus(m.status)) : getCropMetricStatusColor(st);
+                    const fb = m.fallback ? ` <span title="Carried over from an older health card" style="color:#f59e0b;">⚠</span>` : '';
+                    return `<div style="font-size: 0.72rem; color: ${col};" title="${formatMetricPctTooltip(m.pct)} | severity: ${m.normalizedSeverity} | cloud: ${m.cloudPercentage}%">${label}: ${st === '-' ? m.status : st} <span style="color: var(--text-secondary);">(${m.provider} ${formatCellDate(m.date)})</span>${fb}</div>`;
+                };
+                const appTip = `Tier: ${a.tierName} | Area severity: ${a.areaSeverity} | Previous: ${a.previousStatus} on ${formatCellDate(a.previousDate)} | Stage: ${a.cropStageName} | Harvest window: ${a.harvestWindowStartDate} to ${a.harvestWindowEndDate}`;
+                appCellHtml = `
+                    <td style="padding: 0.75rem;" title="${appTip}">
+                        <div style="font-size: 0.85rem; font-weight: 700; color: ${getOverallHealthColor(a.overall)};">${a.overall === '-' ? (a.overallRaw || '-') : a.overall}</div>
+                        <div style="font-size: 0.72rem; color: var(--text-secondary); margin-bottom: 0.25rem;">${formatCellDate(a.captureDate)} · trend ${a.trend} · critical ${a.criticalScore}</div>
+                        ${metricLine('V', 'VIGOR')}
+                        ${metricLine('N', 'NUTRITION')}
+                        ${metricLine('W', 'WATER_STATUS')}
+                        ${metricLine('G', 'GERMINATION')}
+                    </td>
+                `;
+                const verdict = compareHealthToApp(res.overallHealth, a.overall);
+                const vColor = verdict === 'Match' ? '#10b981' : (verdict === 'Mismatch' ? '#ef4444' : 'var(--text-secondary)');
+                const vText = verdict === 'Match' ? '✓ Match' : (verdict === 'Mismatch' ? '✗ Mismatch' : '-');
+                const perInd = ['greenness', 'nitrogen', 'water']
+                    .map(t => `${getHealthTypeLabel(t, mode)}: ${compareIndicatorToApp(getHealthMetricForPlot(res, t, mode).status, a.metrics[appMetricTypeFor(t)])}`)
+                    .join(' | ');
+                matchCellHtml = `
+                    <td style="padding: 0.75rem;" title="${perInd}">
+                        <div style="font-size: 0.8rem; font-weight: 700; color: ${vColor};">${vText}</div>
+                        <div style="font-size: 0.68rem; color: var(--text-secondary); margin-top: 0.2rem;">ours: ${res.overallHealth || '-'}</div>
+                    </td>
+                `;
+            }
+        }
+
         html += `
             <tr style="border-bottom: 1px solid var(--border-color)">
                 <td style="padding: 0.75rem; color: var(--text-primary); font-weight: 500;">${res.plotName}</td>
                 ${overallCellHtml}
+                ${trendCellHtml}
+                ${affectedCellHtml}
+                ${appCellHtml}
+                ${matchCellHtml}
                 ${indicatorCell('greenness')}
                 ${indicatorCell('nitrogen')}
                 ${indicatorCell('water')}
@@ -2894,6 +3364,20 @@ if (typeof module !== 'undefined') {
         getLatestPreGerminationStatus,
         getHealthKpiResults,
         getPreGerminationForMode,
+        buildHealthHistory,
+        computeHealthTrend,
+        getIndicatorsAtStatus,
+        getCriticalIndicators,
+        getSubOptimalIndicators,
+        getSeverityBreakdown,
+        getDrivingIndicator,
+        summarizeHealthTrend,
+        mapAppStressStatus,
+        appMetricTypeFor,
+        extractAppPlotSummary,
+        compareHealthToApp,
+        compareIndicatorToApp,
+        summarizeAppComparison,
         extractSatelliteResult,
         extractV2Selections,
         extractRecordValues,

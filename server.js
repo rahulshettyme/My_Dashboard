@@ -1973,6 +1973,56 @@ app.get('/api/user-aggregate/satellite-v2', (req, res) => {
     satReq.end();
 });
 
+// GET Crop Health Plot Summary Proxy (analytics card API — comparison source)
+app.get('/api/user-aggregate/crop-health-summary', (req, res) => {
+    const { environment, caId } = req.query;
+    const authHeader = req.headers.authorization;
+
+    if (!environment || !caId) return res.status(400).json({ error: 'Missing environment or caId' });
+    if (!authHeader) return res.status(401).json({ error: 'Missing authorization' });
+
+    const db = readDb();
+    const apiBaseUrl = resolveEnvUrl(db, environment, 'api');
+    if (!apiBaseUrl) return res.status(400).json({ error: 'Unknown environment' });
+
+    const fullUrl = `${apiBaseUrl}/services/analytics/api/crop-health/plot-summary?caId=${encodeURIComponent(caId)}`;
+    const urlObj = new URL(fullUrl);
+
+    const options = {
+        hostname: urlObj.hostname,
+        port: 443,
+        path: urlObj.pathname + urlObj.search,
+        method: 'GET',
+        headers: {
+            'Authorization': authHeader,
+            'Accept': 'application/json',
+            'User-Agent': 'Mozilla/5.0'
+        }
+    };
+
+    const cReq = https.request(options, (cRes) => {
+        let data = '';
+        cRes.on('data', chunk => data += chunk);
+        cRes.on('end', () => {
+            if (cRes.statusCode === 204 || !data.trim()) return res.status(204).end();
+            if (data.trim().startsWith('<')) return res.status(502).json({ error: 'API returned HTML' });
+            try {
+                const parsedData = JSON.parse(data);
+                if (cRes.statusCode >= 200 && cRes.statusCode < 300) {
+                    res.json(parsedData);
+                } else {
+                    res.status(cRes.statusCode).json(parsedData);
+                }
+            } catch (e) {
+                console.error('[User Aggregate] Crop Health Summary Parse Error:', e.message);
+                res.status(500).json({ error: 'Failed to proxy crop health summary' });
+            }
+        });
+    });
+    cReq.on('error', e => res.status(500).json({ error: e.message }));
+    cReq.end();
+});
+
 // GET Germination Data Proxy
 app.get('/api/user-aggregate/germination', (req, res) => {
     const { environment, caIds } = req.query;

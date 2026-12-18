@@ -767,3 +767,19 @@ select:disabled {
   transform: translateY(-1px);
   box-shadow: 0 2px 10px rgba(99, 102, 241, 0.3);
 }
+
+/* --- Health KPI grid: prevent card blowout -------------------------------
+   Grid items default to min-width:auto, so a card whose content (the analysis
+   window row, long date strings) is wider than its share refuses to shrink and
+   pushes the last card outside the section. minmax(0,1fr) on the tracks plus
+   min-width:0 here lets the cards shrink and the text wrap instead. */
+#health-kpi-grid > .metric-card,
+#health-overall-card {
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+#health-kpi-grid .metric-card input[type="number"] {
+    max-width: 55px;
+    flex: 0 0 auto;
+}
