@@ -610,11 +610,20 @@ function buildHealthHistory(v2Records, harvestDateObj, limit) {
  * Improving / Deteriorating / Stable, from the two most recent observations.
  * Lower severity than the previous observation is an improvement.
  */
+/**
+ * Trend = this observation compared with the previous one.
+ * With no previous observation there is nothing to compare against, so the
+ * current state alone decides: Normal reads as Improving, anything else as
+ * Deteriorating. (This is what the app card does — it reports IMPROVING for a
+ * first-and-only Normal capture.)
+ * Only '-' when there is no current observation at all.
+ */
 function computeHealthTrend(history) {
-    if (!Array.isArray(history) || history.length < 2) return '-';
+    if (!Array.isArray(history) || history.length === 0) return '-';
     const cur = HEALTH_SEVERITY_RANK[history[0].status];
-    const prev = HEALTH_SEVERITY_RANK[history[1].status];
-    if (cur === undefined || prev === undefined) return '-';
+    if (cur === undefined) return '-';
+    const prev = history.length > 1 ? HEALTH_SEVERITY_RANK[history[1].status] : undefined;
+    if (prev === undefined) return cur === 0 ? 'Improving' : 'Deteriorating';
     if (cur < prev) return 'Improving';
     if (cur > prev) return 'Deteriorating';
     return 'Stable';
@@ -2296,11 +2305,9 @@ function renderHealthSatelliteTable(results) {
             // ({}) are not observations, so say so rather than showing a bare "-".
             let reason = '';
             if (tr === '-') {
-                if (hist.length === 0) reason = res.metricsShape === 'empty'
-                    ? 'no scored captures yet'
-                    : 'no V2 observations';
-                else if (hist.length === 1) reason = 'needs 2 scored observations';
-                else reason = 'status unavailable';
+                reason = res.metricsShape === 'empty' ? 'no scored captures yet' : 'no V2 observations';
+            } else if (hist.length === 1) {
+                reason = 'first observation';
             }
             const histTip = hist.length
                 ? hist.map(h => `${formatCellDate(h.date)}: ${h.status}${h.fallbacks && h.fallbacks.length ? ' (carried: ' + h.fallbacks.join(', ') + ')' : ''}`).join('\n')

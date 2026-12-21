@@ -6,7 +6,7 @@ const { selectYieldPredictionParameters, extractGrowthStageData } = require('../
 // Ratchets forward to tests.length after every task — represents "tests that existed
 // before the CURRENT task's changes", not a fixed historical constant. If this is not
 // bumped, "new" count keeps counting tests added in past sessions as if they were new.
-const baselineCount = 66;
+const baselineCount = 67;
 
 const tests = [
     {
@@ -2479,7 +2479,8 @@ const tests = [
             assert.strictEqual(healthScript.computeHealthTrend(h), 'Deteriorating', 'Moderate -> High');
             assert.strictEqual(healthScript.computeHealthTrend([{ status: 'Normal' }, { status: 'High Stress' }]), 'Improving');
             assert.strictEqual(healthScript.computeHealthTrend([{ status: 'Normal' }, { status: 'Normal' }]), 'Stable');
-            assert.strictEqual(healthScript.computeHealthTrend([{ status: 'Normal' }]), '-', 'One observation -> no trend');
+            assert.strictEqual(healthScript.computeHealthTrend([{ status: 'Normal' }]), 'Improving',
+                'One observation -> judged on the current state alone');
             assert.strictEqual(healthScript.computeHealthTrend([]), '-');
 
             // CMK and metric-less records are skipped
@@ -2622,7 +2623,32 @@ const tests = [
             const hist = healthScript.buildHealthHistory(records, null, 6);
             assert.strictEqual(hist.length, 1, 'Unscored captures must not inflate the observation count');
             assert.strictEqual(hist[0].status, 'Normal');
-            assert.strictEqual(healthScript.computeHealthTrend(hist), '-', 'A trend needs two scored observations');
+            assert.strictEqual(healthScript.computeHealthTrend(hist), 'Improving',
+                'First-and-only observation that is Normal reads as Improving (matches the app card)');
+        }
+    },
+    {
+        name: 'computeHealthTrend with no previous observation falls back to the current state',
+        fn: () => {
+            const f = healthScript.computeHealthTrend;
+            const h = (s) => [{ status: s }];
+            assert.strictEqual(f(h('Normal')), 'Improving', 'No previous + Normal = Improving');
+            assert.strictEqual(f(h('Moderate Stress')), 'Deteriorating', 'No previous + not Normal = Deteriorating');
+            assert.strictEqual(f(h('High Stress')), 'Deteriorating');
+            // Nothing to report at all
+            assert.strictEqual(f([]), '-');
+            assert.strictEqual(f(null), '-');
+            assert.strictEqual(f(h('-')), '-', 'An unknown current status yields no trend');
+            // An unknown PREVIOUS status is treated as no previous, not as a blank trend
+            assert.strictEqual(f([{ status: 'Normal' }, { status: '-' }]), 'Improving');
+            assert.strictEqual(f([{ status: 'High Stress' }, { status: '-' }]), 'Deteriorating');
+            // With a real previous observation the comparison wins over the fallback
+            assert.strictEqual(f([{ status: 'Normal' }, { status: 'Normal' }]), 'Stable',
+                'Normal after Normal is Stable, not Improving');
+            assert.strictEqual(f([{ status: 'High Stress' }, { status: 'High Stress' }]), 'Stable',
+                'High Stress after High Stress is Stable, not Deteriorating');
+            assert.strictEqual(f([{ status: 'Moderate Stress' }, { status: 'High Stress' }]), 'Improving');
+            assert.strictEqual(f([{ status: 'Moderate Stress' }, { status: 'Normal' }]), 'Deteriorating');
         }
     },
     {
