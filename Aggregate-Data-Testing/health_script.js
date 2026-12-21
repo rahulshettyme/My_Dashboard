@@ -485,6 +485,37 @@ function getHealthTypeLabel(type, mode) {
     return type === 'greenness' ? 'Greenness' : (type === 'nitrogen' ? 'Nutrient' : 'Water Stress');
 }
 
+/**
+ * A record only counts as V2 data when its cropMetrics[0] actually carries a verdict.
+ * The API commonly returns `cropMetrics: [{}]` — an EMPTY object — for captures that
+ * have not been scored yet. That is truthy, so a bare `cropMetrics[0]` check wrongly
+ * treats those captures as observations and yields blank statuses.
+ */
+function hasV2Verdicts(record) {
+    const m = record && record.metrics && record.metrics.cropMetrics && record.metrics.cropMetrics[0];
+    if (!m) return false;
+    return ['overallCropVigor', 'overallCropNutrition', 'overallCropWaterStatus']
+        .some(k => m[k] !== undefined && m[k] !== null);
+}
+
+/** The pre-revamp cropMetrics shape (deviation categories). */
+function hasLegacyDeviations(record) {
+    const m = record && record.metrics && record.metrics.cropMetrics && record.metrics.cropMetrics[0];
+    if (!m) return false;
+    return ['plotDeviationNDVI', 'plotDeviationNDRE', 'plotDeviationLSWI']
+        .some(k => m[k] !== undefined && m[k] !== null);
+}
+
+/** `trend` from the app card, mapped to our labels. */
+function mapAppTrend(val) {
+    if (val === undefined || val === null || val === '') return '-';
+    const v = String(val).toUpperCase().trim();
+    if (v === 'IMPROVING') return 'Improving';
+    if (v === 'DETERIORATING') return 'Deteriorating';
+    if (v === 'STABLE') return 'Stable';
+    return '-';
+}
+
 /* ---------------------------------------------------------------------------
  * Phase 2 analytics: observation history, trend, severity breakdown,
  * driving indicator and affected indicators.
@@ -506,7 +537,7 @@ function buildHealthHistory(v2Records, harvestDateObj, limit) {
     const valid = v2Records.filter(r => {
         const b = r.metrics?.errorCodes?.boundaryMetrics;
         if (b === 'discarded' || b === 'cmk') return false;
-        if (!(r.metrics && r.metrics.cropMetrics && r.metrics.cropMetrics[0])) return false;
+        if (!hasV2Verdicts(r)) return false;
         if (harvestDateObj && r.capturedDateTime) {
             const d = new Date(r.capturedDateTime);
             if (!isNaN(d.getTime()) && d.getTime() > harvestDateObj.getTime()) return false;
@@ -857,7 +888,7 @@ function extractRecordValues(record) {
  * Sentinel-only PL Crop Water Status record, and reports which shape the data is in.
  */
 function extractV2Selections(records, harvestDateObj, caIdForLog) {
-    const empty = { planetV2: null, sentinelV2: null, plV2: null, plWaterV2: null, plWaterV2Date: '-', metricsShape: 'none', preGerminationV2: '-' };
+    const empty = { planetV2: null, sentinelV2: null, plV2: null, plWaterV2: null, plWaterV2Date: '-', metricsShape: 'none', scoredObservations: 0, preGerminationV2: '-' };
     if (!Array.isArray(records) || records.length === 0) return empty;
 
     const validRecords = records.filter(record => {
@@ -884,8 +915,7 @@ function extractV2Selections(records, harvestDateObj, caIdForLog) {
         return isNaN(d.getTime()) ? '' : d.toDateString();
     };
 
-    const hasMetrics = (r) => !!(r.metrics && r.metrics.cropMetrics && r.metrics.cropMetrics[0]);
-    const metricRecords = validRecords.filter(hasMetrics);
+    const metricRecords = validRecords.filter(hasV2Verdicts);
 
     let planetV2 = null, sentinelV2 = null;
     for (const record of metricRecords) {
@@ -916,21 +946,27 @@ function extractV2Selections(records, harvestDateObj, caIdForLog) {
     }
 
     // Which cropMetrics shape is this plot's data actually in?
+    //   v2     -> at least one capture carries overallCrop* verdicts
+    //   legacy -> only the pre-revamp plotDeviation* categories
+    //   empty  -> cropMetrics present but an empty object (capture not scored yet)
+    //   none   -> no cropMetrics at all
     let metricsShape = 'none';
     if (metricRecords.length > 0) {
-        const m0 = metricRecords[0].metrics.cropMetrics[0];
-        const hasV2Keys = ['overallCropVigor', 'overallCropNutrition', 'overallCropWaterStatus']
-            .some(k => m0[k] !== undefined && m0[k] !== null);
-        metricsShape = hasV2Keys ? 'v2' : 'legacy';
-        if (metricsShape === 'legacy') {
-            console.warn(`[Health V2] Plot ${caIdForLog}: cropMetrics present but in the OLD shape (no overallCropVigor/Nutrition/WaterStatus). V2 columns will show "-". Keys found:`, Object.keys(m0));
-        }
+        metricsShape = 'v2';
+    } else if (validRecords.some(hasLegacyDeviations)) {
+        metricsShape = 'legacy';
+        console.warn(`[Health V2] Plot ${caIdForLog}: cropMetrics present but in the OLD shape (no overallCrop* verdicts). V2 columns will show "-".`);
+    } else if (validRecords.some(r => r.metrics && r.metrics.cropMetrics && r.metrics.cropMetrics[0])) {
+        metricsShape = 'empty';
+        console.warn(`[Health V2] Plot ${caIdForLog}: ${validRecords.length} valid record(s), all with EMPTY cropMetrics ({}) — no capture has been scored yet.`);
     } else {
-        console.warn(`[Health V2] Plot ${caIdForLog}: ${validRecords.length} valid record(s) but NONE carry metrics.cropMetrics[0]. Latest record metrics keys:`, Object.keys(validRecords[0].metrics || {}));
+        console.warn(`[Health V2] Plot ${caIdForLog}: ${validRecords.length} valid record(s), none carrying cropMetrics.`);
     }
 
+    const scoredObservations = metricRecords.length;
+
     return {
-        planetV2, sentinelV2, plV2, plWaterV2, plWaterV2Date, metricsShape,
+        planetV2, sentinelV2, plV2, plWaterV2, plWaterV2Date, metricsShape, scoredObservations,
         preGerminationV2: getLatestPreGerminationStatus(validRecords)
     };
 }
@@ -1001,6 +1037,7 @@ function extractSatelliteResult(records, harvestDateObj, caIdForLog, v2Records) 
     const planetV2 = v2.planetV2, sentinelV2 = v2.sentinelV2, plV2 = v2.plV2;
     const plWaterV2 = v2.plWaterV2, plWaterV2Date = v2.plWaterV2Date;
     const metricsShape = v2.metricsShape, preGerminationV2 = v2.preGerminationV2;
+    const scoredObservations = v2.scoredObservations;
 
     // 4. Extract the PL record (for Greenness & Nitrogen)
     // Must be strictly from a previous calendar day than the overall latest record (validRecords[0])
@@ -1041,7 +1078,7 @@ function extractSatelliteResult(records, harvestDateObj, caIdForLog, v2Records) 
     // 6. Pre-Germination: check only the latest valid record (older ones are implied)
     const preGermination = getLatestPreGerminationStatus(validRecords);
 
-    return { planetData, sentinelData, plData, preGermination, planetV2, sentinelV2, plV2, plWaterV2, plWaterV2Date, metricsShape, preGerminationV2 };
+    return { planetData, sentinelData, plData, preGermination, planetV2, sentinelV2, plV2, plWaterV2, plWaterV2Date, metricsShape, scoredObservations, preGerminationV2 };
 }
 
 /**
@@ -1279,6 +1316,7 @@ async function handleLoadHealthData() {
                 harvestedDate: formatDate(rawHarvestDate),
                 isPreGermination: satResult?.preGermination || '-',
                 metricsShape: satResult?.metricsShape || 'none',
+                scoredObservations: satResult?.scoredObservations || 0,
                 appSummary: appSummary,
                 healthHistory: buildHealthHistory(satV2Records, harvestDateObj, 6),
                 isPreGerminationV2: satResult?.preGerminationV2 || '-',
@@ -1372,7 +1410,9 @@ async function handleLoadHealthData() {
             if (getHealthDisplayMode() === HEALTH_MODE_V2) {
                 const legacyShape = healthResults.filter(r => r.metricsShape === 'legacy').length;
                 const noneShape = healthResults.filter(r => r.metricsShape === 'none').length;
+                const emptyShape = healthResults.filter(r => r.metricsShape === 'empty').length;
                 if (legacyShape > 0) msg += ` ⚠ ${legacyShape} plot(s) still return the OLD cropMetrics shape — their V2 columns show "-".`;
+                if (emptyShape > 0) msg += ` ⚠ ${emptyShape} plot(s) have captures with empty cropMetrics ({}) — not scored yet.`;
                 if (noneShape > 0) msg += ` ⚠ ${noneShape} plot(s) have no cropMetrics at all.`;
             }
             healthStatus.textContent = msg;
@@ -2252,13 +2292,24 @@ function renderHealthSatelliteTable(results) {
         if (isV2) {
             const tr = res.healthTrend || '-';
             const hist = Array.isArray(res.healthHistory) ? res.healthHistory : [];
+            // A trend needs two SCORED observations; captures with empty cropMetrics
+            // ({}) are not observations, so say so rather than showing a bare "-".
+            let reason = '';
+            if (tr === '-') {
+                if (hist.length === 0) reason = res.metricsShape === 'empty'
+                    ? 'no scored captures yet'
+                    : 'no V2 observations';
+                else if (hist.length === 1) reason = 'needs 2 scored observations';
+                else reason = 'status unavailable';
+            }
             const histTip = hist.length
                 ? hist.map(h => `${formatCellDate(h.date)}: ${h.status}${h.fallbacks && h.fallbacks.length ? ' (carried: ' + h.fallbacks.join(', ') + ')' : ''}`).join('\n')
-                : 'No V2 observation history';
+                : 'No scored V2 observations for this plot';
             trendCellHtml = `
                 <td style="padding: 0.75rem;" title="${histTip}">
                     <div style="font-size: 0.82rem; font-weight: 700; color: ${getHealthTrendColor(tr)};">${getHealthTrendIcon(tr)} ${tr}</div>
-                    <div style="font-size: 0.68rem; color: var(--text-secondary); margin-top: 0.2rem;">${hist.length} obs</div>
+                    <div style="font-size: 0.68rem; color: var(--text-secondary); margin-top: 0.2rem;">${hist.length} scored obs</div>
+                    ${reason ? `<div style="font-size: 0.65rem; color: var(--text-secondary); font-style: italic;">${reason}</div>` : ''}
                 </td>
             `;
 
@@ -2289,7 +2340,11 @@ function renderHealthSatelliteTable(results) {
                 appCellHtml = `
                     <td style="padding: 0.75rem;" title="${appTip}">
                         <div style="font-size: 0.85rem; font-weight: 700; color: ${getOverallHealthColor(a.overall)};">${a.overall === '-' ? (a.overallRaw || '-') : a.overall}</div>
-                        <div style="font-size: 0.72rem; color: var(--text-secondary); margin-bottom: 0.25rem;">${formatCellDate(a.captureDate)} · trend ${a.trend} · critical ${a.criticalScore}</div>
+                        <div style="font-size: 0.72rem; color: var(--text-secondary); margin-bottom: 0.25rem;">
+                            ${formatCellDate(a.captureDate)} ·
+                            <span style="font-weight: 700; color: ${getHealthTrendColor(mapAppTrend(a.trend))}; background: ${getHealthTrendColor(mapAppTrend(a.trend))}1f; padding: 0 4px; border-radius: 3px;">${getHealthTrendIcon(mapAppTrend(a.trend))} ${a.trend}</span>
+                            · critical <strong style="color: ${a.criticalScore > 0 ? '#ef4444' : 'var(--text-secondary)'};">${a.criticalScore}</strong>
+                        </div>
                         ${metricLine('V', 'VIGOR')}
                         ${metricLine('N', 'NUTRITION')}
                         ${metricLine('W', 'WATER_STATUS')}
@@ -2301,7 +2356,8 @@ function renderHealthSatelliteTable(results) {
                 const vText = verdict === 'Match' ? '✓ Match' : (verdict === 'Mismatch' ? '✗ Mismatch' : '-');
                 const perInd = ['greenness', 'nitrogen', 'water']
                     .map(t => `${getHealthTypeLabel(t, mode)}: ${compareIndicatorToApp(getHealthMetricForPlot(res, t, mode).status, a.metrics[appMetricTypeFor(t)])}`)
-                    .join(' | ');
+                    .join(' | ')
+                    + `\nTrend — ours: ${res.healthTrend || '-'} | app: ${mapAppTrend(a.trend)} (app basis: previous card ${a.previousStatus} on ${formatCellDate(a.previousDate)})`;
                 matchCellHtml = `
                     <td style="padding: 0.75rem;" title="${perInd}">
                         <div style="font-size: 0.8rem; font-weight: 700; color: ${vColor};">${vText}</div>
@@ -3364,8 +3420,13 @@ if (typeof module !== 'undefined') {
         getLatestPreGerminationStatus,
         getHealthKpiResults,
         getPreGerminationForMode,
+        hasV2Verdicts,
+        hasLegacyDeviations,
+        mapAppTrend,
         buildHealthHistory,
         computeHealthTrend,
+        getHealthTrendColor,
+        getHealthTrendIcon,
         getIndicatorsAtStatus,
         getCriticalIndicators,
         getSubOptimalIndicators,

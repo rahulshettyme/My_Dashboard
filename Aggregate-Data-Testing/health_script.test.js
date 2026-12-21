@@ -6,7 +6,7 @@ const { selectYieldPredictionParameters, extractGrowthStageData } = require('../
 // Ratchets forward to tests.length after every task — represents "tests that existed
 // before the CURRENT task's changes", not a fixed historical constant. If this is not
 // bumped, "new" count keeps counting tests added in past sessions as if they were new.
-const baselineCount = 62;
+const baselineCount = 66;
 
 const tests = [
     {
@@ -2307,9 +2307,9 @@ const tests = [
             ];
             const r = healthScript.extractSatelliteResult(oldShape, null, 'OLD');
             assert.strictEqual(r.metricsShape, 'legacy', 'Old-shape cropMetrics must be reported, not treated as V2');
-            assert.strictEqual(r.planetV2.date, '2026-12-17T00:00:00Z', 'The capture date is still valid...');
-            assert.strictEqual(r.planetV2.vigor, '-', '...but there is no V2 verdict to show');
-            assert.strictEqual(r.planetV2.greenness, 'normal', 'Legacy mode still reads this plot fine');
+            assert.strictEqual(r.planetV2, null, 'A legacy-shape record carries no V2 verdict, so it is not a V2 observation');
+            assert.strictEqual(r.scoredObservations, 0, 'and it must not be counted as a scored observation');
+            assert.strictEqual(r.planetData.greenness, 'normal', 'Legacy mode still reads this plot fine');
 
             const none = healthScript.extractSatelliteResult(
                 [{ capturedDateTime: '2026-12-17T00:00:00Z', provider: 'planet',
@@ -2347,7 +2347,7 @@ const tests = [
             // Without a v2 feed the same v1 records fall back to themselves and report 'legacy'
             const noV2 = healthScript.extractSatelliteResult(v1, null, 'MIX');
             assert.strictEqual(noV2.metricsShape, 'legacy');
-            assert.strictEqual(noV2.planetV2.vigor, '-');
+            assert.strictEqual(noV2.planetV2, null, 'No v2 feed means no V2 observation to show');
         }
     },
     {
@@ -2570,7 +2570,100 @@ const tests = [
             assert.strictEqual(c.mismatch, 1);
             assert.strictEqual(c.notComparable, 1);
         }
-    }
+    },
+    {
+        name: 'hasV2Verdicts rejects an EMPTY cropMetrics object (the live QA2 shape)',
+        fn: () => {
+            const f = healthScript.hasV2Verdicts;
+            const mk = (cm) => ({ metrics: { cropMetrics: cm } });
+            // The API returns `cropMetrics: [{}]` for captures that have not been scored.
+            // `{}` is truthy, so a bare cropMetrics[0] check wrongly admits it.
+            assert.strictEqual(f(mk([{}])), false, 'An empty cropMetrics object is NOT a verdict');
+            assert.strictEqual(f(mk([])), false);
+            assert.strictEqual(f(mk(undefined)), false);
+            assert.strictEqual(f(null), false);
+            assert.strictEqual(f(mk([{ plotDeviationNDVI: 'normal' }])), false, 'Legacy keys are not V2 verdicts');
+            assert.strictEqual(f(mk([{ overallCropVigor: 'optimal' }])), true);
+            assert.strictEqual(f(mk([{ overallCropWaterStatus: 'critical' }])), true, 'Any one verdict is enough');
+            assert.strictEqual(f(mk([{ overallCropVigor: null }])), false, 'A null verdict is no verdict');
+
+            assert.strictEqual(healthScript.hasLegacyDeviations(mk([{ plotDeviationLSWI: 'low' }])), true);
+            assert.strictEqual(healthScript.hasLegacyDeviations(mk([{}])), false);
+        }
+    },
+    {
+        name: 'Captures with empty cropMetrics are not counted as observations (caId 5993051 symptom)',
+        fn: () => {
+            // Reproduces the live QA2 plot: many captures, only ONE of them scored.
+            const records = [
+                { capturedDateTime: '2026-11-11T00:00:00Z', provider: 'sentinel2', isPreGermination: false,
+                  metrics: { statistics: {}, cropMetrics: [{}], errorCodes: {} } },
+                { capturedDateTime: '2026-11-21T00:00:00Z', provider: 'sentinel2', isPreGermination: false,
+                  metrics: { statistics: {}, cropMetrics: [{}], errorCodes: {} } },
+                { capturedDateTime: '2026-12-01T00:00:00Z', provider: 'sentinel2', isPreGermination: false,
+                  metrics: { statistics: {}, errorCodes: {},
+                             cropMetrics: [{ overallCropVigor: 'optimal', overallCropNutrition: 'optimal',
+                                             overallCropWaterStatus: 'optimal' }] } }
+            ];
+            const r = healthScript.extractSatelliteResult([], null, '5993051', records);
+            assert.strictEqual(r.metricsShape, 'v2');
+            assert.strictEqual(r.scoredObservations, 1, 'Only the scored capture counts');
+            assert.strictEqual(r.sentinelV2.date, '2026-12-01T00:00:00Z',
+                'Selection must skip the empty captures, not latch onto the latest record');
+            assert.strictEqual(r.sentinelV2.vigor, 'optimal');
+
+            // Empty-only plot reports the 'empty' shape so the status line can explain itself
+            const emptyOnly = healthScript.extractSatelliteResult([], null, 'EMPTY', [records[0], records[1]]);
+            assert.strictEqual(emptyOnly.metricsShape, 'empty');
+            assert.strictEqual(emptyOnly.scoredObservations, 0);
+            assert.strictEqual(emptyOnly.sentinelV2, null);
+
+            // History counts scored days only -> one observation -> no trend (not a bogus one)
+            const hist = healthScript.buildHealthHistory(records, null, 6);
+            assert.strictEqual(hist.length, 1, 'Unscored captures must not inflate the observation count');
+            assert.strictEqual(hist[0].status, 'Normal');
+            assert.strictEqual(healthScript.computeHealthTrend(hist), '-', 'A trend needs two scored observations');
+        }
+    },
+    {
+        name: 'computeHealthTrend works once a second scored observation exists',
+        fn: () => {
+            const records = [
+                { capturedDateTime: '2026-11-21T00:00:00Z', provider: 'sentinel2', isPreGermination: false,
+                  metrics: { statistics: {}, errorCodes: {},
+                             cropMetrics: [{ overallCropVigor: 'critical', overallCropNutrition: 'optimal',
+                                             overallCropWaterStatus: 'optimal' }] } },
+                { capturedDateTime: '2026-11-26T00:00:00Z', provider: 'sentinel2', isPreGermination: false,
+                  metrics: { statistics: {}, cropMetrics: [{}], errorCodes: {} } },
+                { capturedDateTime: '2026-12-01T00:00:00Z', provider: 'sentinel2', isPreGermination: false,
+                  metrics: { statistics: {}, errorCodes: {},
+                             cropMetrics: [{ overallCropVigor: 'optimal', overallCropNutrition: 'optimal',
+                                             overallCropWaterStatus: 'optimal' }] } }
+            ];
+            const hist = healthScript.buildHealthHistory(records, null, 6);
+            assert.strictEqual(hist.length, 2, 'The unscored day in between is skipped');
+            assert.strictEqual(hist[0].status, 'Normal', 'Newest first');
+            assert.strictEqual(hist[1].status, 'High Stress');
+            assert.strictEqual(healthScript.computeHealthTrend(hist), 'Improving');
+        }
+    },
+    {
+        name: 'mapAppTrend normalises the app card trend for highlighting',
+        fn: () => {
+            const f = healthScript.mapAppTrend;
+            assert.strictEqual(f('IMPROVING'), 'Improving');
+            assert.strictEqual(f('deteriorating'), 'Deteriorating');
+            assert.strictEqual(f('STABLE'), 'Stable');
+            assert.strictEqual(f(null), '-');
+            assert.strictEqual(f(''), '-');
+            assert.strictEqual(f('WHATEVER'), '-');
+            // Each mapped trend must resolve to a real colour/icon so the chip renders
+            ['Improving', 'Deteriorating', 'Stable', '-'].forEach(t => {
+                assert.ok(healthScript.getHealthTrendColor(t), `colour for ${t}`);
+                assert.ok(typeof healthScript.getHealthTrendIcon(t) === 'string', `icon for ${t}`);
+            });
+        }
+    },
 ];
 
 function runSuite() {
