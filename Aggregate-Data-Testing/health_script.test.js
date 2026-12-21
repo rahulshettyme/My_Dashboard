@@ -6,7 +6,7 @@ const { selectYieldPredictionParameters, extractGrowthStageData } = require('../
 // Ratchets forward to tests.length after every task — represents "tests that existed
 // before the CURRENT task's changes", not a fixed historical constant. If this is not
 // bumped, "new" count keeps counting tests added in past sessions as if they were new.
-const baselineCount = 67;
+const baselineCount = 70;
 
 const tests = [
     {
@@ -2688,6 +2688,115 @@ const tests = [
                 assert.ok(healthScript.getHealthTrendColor(t), `colour for ${t}`);
                 assert.ok(typeof healthScript.getHealthTrendIcon(t) === 'string', `icon for ${t}`);
             });
+        }
+    },
+    {
+        name: 'Plot status phase rules 1-4 (pre-germination / window / after window)',
+        fn: () => {
+            const V = 'cropMetricsV2';
+            const f = healthScript.resolveOverallHealthForPlot;
+            const base = {
+                isPreGermination: 'No', isPreGerminationV2: 'No', planetV2Date: '-',
+                sentinelV2Date: '2026-12-01T00:00:00Z',
+                sentinelVigor: 'optimal', sentinelNutrition: 'optimal', sentinelWaterStatus: 'optimal',
+                planetGermination: 'Need Attention', planetGermDate: '2026-11-20T00:00:00Z',
+                sentinelGermination: '-', plGermination: '-'
+            };
+            const with_ = (o) => Object.assign({}, base, o);
+
+            // RULE 1 - pre-germination: nothing considered, even when the capture IS scored
+            const pg = with_({ isPreGermination: 'Yes', isPreGerminationV2: 'Yes', inGerminationWindow: '-',
+                               sentinelVigor: 'critical', sentinelNutrition: 'critical', sentinelWaterStatus: 'critical' });
+            assert.strictEqual(f(pg, V, true).status, '-', 'Pre-germination plot must have no status');
+            assert.strictEqual(f(pg, V, true).source, 'Pre-Germination');
+            assert.strictEqual(healthScript.getHealthKpiResults([pg], false, V).length, 0,
+                'and must be dropped from aggregation');
+            assert.strictEqual(f(with_({ isPreGerminationV2: 'Yes', inGerminationWindow: 'Yes' }), V, true).source,
+                'Pre-Germination', 'Pre-germination is the earlier phase and takes precedence over the window');
+
+            // RULE 2 - inside the germination window: germination only, indicators ignored
+            const inWin = f(with_({ inGerminationWindow: 'Yes' }), V, true);
+            assert.strictEqual(inWin.status, 'High Stress', 'Germination Need Attention drives the status');
+            assert.strictEqual(inWin.source, 'Germination');
+            assert.strictEqual(inWin.date, '2026-11-20T00:00:00Z', 'and the germination date is shown');
+            assert.strictEqual(f(with_({ inGerminationWindow: 'Yes', planetGermination: 'Good' }), V, true).status, 'Normal',
+                'All-optimal indicators cannot rescue or worsen it - germination alone decides');
+            assert.strictEqual(f(with_({ inGerminationWindow: 'Yes', planetGermination: '-', planetGermDate: '-' }), V, true).status, '-',
+                'In-window with no germination value is No Data, it does NOT fall back to indicators');
+
+            // RULE 3 - past pre-germination, no germination data loaded: use health indicators
+            const noGerm = f(with_({ inGerminationWindow: '-' }), V, false);
+            assert.strictEqual(noGerm.status, 'Normal');
+            assert.strictEqual(noGerm.source, 'Indicators');
+            assert.strictEqual(noGerm.date, new Date('2026-12-01T00:00:00Z').toISOString(),
+                'Indicator date is the latest of the three');
+            assert.strictEqual(f(with_({ inGerminationWindow: '-' }), V, true).source, 'Indicators',
+                'Germination loaded but no window/record for this plot: still indicators');
+
+            // RULE 4 - window closed: health indicators only, germination ignored
+            const after = f(with_({ inGerminationWindow: 'No' }), V, true);
+            assert.strictEqual(after.status, 'Normal',
+                'Germination Need Attention must NOT leak in after the window closes');
+            assert.strictEqual(after.source, 'Indicators');
+
+            // Nothing scored at all -> No Data, never a default Normal
+            assert.strictEqual(f(with_({ inGerminationWindow: 'No', sentinelVigor: '-', sentinelNutrition: '-',
+                                         sentinelWaterStatus: '-', sentinelV2Date: '-' }), V, true).status, '-');
+        }
+    },
+    {
+        name: 'Pre-germination captures never enter the observation history',
+        fn: () => {
+            const mk = (d, pg, v) => ({
+                capturedDateTime: d, provider: 'sentinel2', isPreGermination: pg,
+                metrics: { statistics: {}, errorCodes: {},
+                           cropMetrics: [{ overallCropVigor: v, overallCropNutrition: v, overallCropWaterStatus: v }] }
+            });
+            assert.strictEqual(healthScript.buildHealthHistory([mk('2026-12-01T00:00:00Z', true, 'critical')], null, 6).length, 0,
+                'A scored pre-germination capture is still not an observation');
+            assert.strictEqual(healthScript.buildHealthHistory([mk('2026-12-01T00:00:00Z', 'Yes', 'critical')], null, 6).length, 0,
+                'Both the boolean and the string form of the flag are honoured');
+
+            const hist = healthScript.buildHealthHistory([
+                mk('2026-11-10T00:00:00Z', true, 'critical'),
+                mk('2026-11-20T00:00:00Z', false, 'subOptimal'),
+                mk('2026-12-01T00:00:00Z', false, 'optimal')
+            ], null, 6);
+            assert.strictEqual(hist.length, 2, 'The pre-germination day is dropped');
+            assert.deepStrictEqual(hist.map(x => x.status), ['Normal', 'Moderate Stress']);
+            assert.strictEqual(healthScript.computeHealthTrend(hist), 'Improving',
+                'and the trend is not polluted by the pre-germination day');
+        }
+    },
+    {
+        name: 'The germination window never outlives the record it came from',
+        fn: () => {
+            // The window is an attribute OF a germination record, so a window can never
+            // exist without a verdict to judge. Resolving it from the raw record set while
+            // the verdict came from the harvest-filtered set broke that invariant: a plot
+            // harvested before its window closed reported inGerminationWindow 'Yes' with no
+            // germination value, and resolveOverallHealthForPlot returned a silent '-'.
+            const rec = {
+                provider: 'planet', date: '2026-12-10T00:00:00Z',
+                data: { cropGermination: 'Good', cropGerminationPerc: 88, das: 20 },
+                analysisWindow: { window_start: '2026-12-05T00:00:00Z', window_end: '2026-12-30T00:00:00Z' }
+            };
+            const w = healthScript.resolveGerminationWindow([rec]);
+            assert.ok(w && w.end === '2026-12-30T00:00:00Z', 'A kept record still yields its window');
+
+            // Once the record is filtered out there is no window either, so the plot falls
+            // through to the indicator rules instead of stalling on No Data.
+            assert.strictEqual(healthScript.resolveGerminationWindow([]), null,
+                'No surviving germination record means no window');
+
+            // Sentinel records and Planet records without a window never provide one
+            assert.strictEqual(healthScript.resolveGerminationWindow([
+                { provider: 'sentinel2', date: '2026-12-10T00:00:00Z',
+                  analysisWindow: { window_end: '2026-12-30T00:00:00Z' } }
+            ]), null, 'The window is Planet-only');
+            assert.strictEqual(healthScript.resolveGerminationWindow([
+                { provider: 'planet', date: '2026-12-10T00:00:00Z', data: { cropGermination: 'Good' } }
+            ]), null, 'A Planet record without analysisWindow provides no window');
         }
     },
 ];

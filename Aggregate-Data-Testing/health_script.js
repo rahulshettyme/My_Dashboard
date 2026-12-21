@@ -428,6 +428,15 @@ function getHealthMetricForPlot(res, type, mode) {
 function resolveOverallHealthForPlot(res, mode, germinationLoaded) {
     if (!res || mode !== HEALTH_MODE_V2) return { status: '-', date: '-', source: '-' };
 
+    // Rule 1 — during pre-germination nothing is considered, for the plot status as
+    // well as for aggregation. The API can still score a pre-germination capture, so
+    // this must be an explicit gate: without it the plot shows an indicator-derived
+    // verdict it should not have. Checked before the germination window because
+    // pre-germination is the earlier phase.
+    if (getPreGerminationForMode(res, mode) === 'Yes') {
+        return { status: '-', date: '-', source: 'Pre-Germination' };
+    }
+
     if (germinationLoaded && res.inGerminationWindow === 'Yes') {
         const g = getHealthMetricForPlot(res, 'germination', mode);
         return {
@@ -538,6 +547,8 @@ function buildHealthHistory(v2Records, harvestDateObj, limit) {
         const b = r.metrics?.errorCodes?.boundaryMetrics;
         if (b === 'discarded' || b === 'cmk') return false;
         if (!hasV2Verdicts(r)) return false;
+        // Rule 1 — a pre-germination capture is not an observation, even when scored.
+        if (r.isPreGermination === true || r.isPreGermination === 'Yes') return false;
         if (harvestDateObj && r.capturedDateTime) {
             const d = new Date(r.capturedDateTime);
             if (!isNaN(d.getTime()) && d.getTime() > harvestDateObj.getTime()) return false;
@@ -1233,10 +1244,6 @@ async function handleLoadHealthData() {
             let planetGerm = null, sentinelGerm = null, plGerm = null;
             let germWindow = null;
             if (shouldLoadGerm && gData && gData.records) {
-                // Germination analysis window (Planet-only, latest record) — drives the
-                // "other indicators are not used until the window closes" rule.
-                germWindow = resolveGerminationWindow(gData.records);
-
                 const getCalendarDay = (dateStr) => {
                     if (!dateStr || dateStr === '-') return '';
                     const d = new Date(dateStr);
@@ -1252,6 +1259,15 @@ async function handleLoadHealthData() {
                     }
                     return true;
                 });
+
+                // Germination analysis window (Planet-only, latest record) — drives the
+                // "other indicators are not used until the window closes" rule.
+                // Resolved from the SAME harvest-filtered record set as the germination
+                // verdict: the window is an attribute OF a germination record, so it must
+                // never outlive the record it came from. Reading it from the raw set let a
+                // plot harvested before its window closed report inGerminationWindow 'Yes'
+                // with no verdict to judge, producing a silent '-'.
+                germWindow = resolveGerminationWindow(validGermRecords);
 
                 validGermRecords.sort((a, b) => {
                     const tA = new Date(a.date).getTime();
