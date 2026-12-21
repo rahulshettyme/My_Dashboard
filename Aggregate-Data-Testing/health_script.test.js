@@ -6,7 +6,7 @@ const { selectYieldPredictionParameters, extractGrowthStageData } = require('../
 // Ratchets forward to tests.length after every task — represents "tests that existed
 // before the CURRENT task's changes", not a fixed historical constant. If this is not
 // bumped, "new" count keeps counting tests added in past sessions as if they were new.
-const baselineCount = 70;
+const baselineCount = 72;
 
 const tests = [
     {
@@ -2739,9 +2739,19 @@ const tests = [
                 'Germination Need Attention must NOT leak in after the window closes');
             assert.strictEqual(after.source, 'Indicators');
 
-            // Nothing scored at all -> No Data, never a default Normal
-            assert.strictEqual(f(with_({ inGerminationWindow: 'No', sentinelVigor: '-', sentinelNutrition: '-',
-                                         sentinelWaterStatus: '-', sentinelV2Date: '-' }), V, true).status, '-');
+            // Window closed with NO health data -> keep showing the germination verdict
+            const noHealth = with_({ inGerminationWindow: 'No', sentinelVigor: '-', sentinelNutrition: '-',
+                                     sentinelWaterStatus: '-', sentinelV2Date: '-' });
+            const fb = f(noHealth, V, true);
+            assert.strictEqual(fb.status, 'High Stress', 'Germination carries the plot until health data arrives');
+            assert.strictEqual(fb.source, healthScript.OVERALL_SOURCE_GERM_FALLBACK);
+            assert.strictEqual(fb.date, '2026-11-20T00:00:00Z', 'and it shows the germination date');
+
+            // With germination not loaded there is nothing to fall back to
+            assert.strictEqual(f(noHealth, V, false).status, '-', 'No germination loaded -> No Data');
+            // Nor when germination itself has no verdict
+            assert.strictEqual(f(Object.assign({}, noHealth, { planetGermination: '-' }), V, true).status, '-',
+                'Still No Data, never a default Normal');
         }
     },
     {
@@ -2797,6 +2807,58 @@ const tests = [
             assert.strictEqual(healthScript.resolveGerminationWindow([
                 { provider: 'planet', date: '2026-12-10T00:00:00Z', data: { cropGermination: 'Good' } }
             ]), null, 'A Planet record without analysisWindow provides no window');
+        }
+    },
+    {
+        name: 'Health data outranks germination once the window has closed',
+        fn: () => {
+            const V = 'cropMetricsV2';
+            const f = healthScript.resolveOverallHealthForPlot;
+            // Germination says Need Attention, health data says all-optimal.
+            // After the window, health wins outright - germination must NOT be mixed in.
+            const row = {
+                isPreGermination: 'No', isPreGerminationV2: 'No', inGerminationWindow: 'No', planetV2Date: '-',
+                sentinelV2Date: '2026-12-01T00:00:00Z',
+                sentinelVigor: 'optimal', sentinelNutrition: 'optimal', sentinelWaterStatus: 'optimal',
+                planetGermination: 'Need Attention', planetGermDate: '2026-11-20T00:00:00Z',
+                sentinelGermination: '-', plGermination: '-'
+            };
+            const r = f(row, V, true);
+            assert.strictEqual(r.status, 'Normal', 'Health data alone decides; germination is not combined');
+            assert.strictEqual(r.source, 'Indicators');
+
+            // Only a PARTIAL loss of health data still counts as health data
+            const partial = f(Object.assign({}, row, { sentinelWaterStatus: '-' }), V, true);
+            assert.strictEqual(partial.source, 'Indicators',
+                'One missing indicator does not trigger the germination fallback');
+            assert.strictEqual(partial.status, 'Normal');
+
+            // Losing ALL health data hands the plot back to germination
+            const none = f(Object.assign({}, row, { sentinelVigor: '-', sentinelNutrition: '-',
+                                                    sentinelWaterStatus: '-' }), V, true);
+            assert.strictEqual(none.source, healthScript.OVERALL_SOURCE_GERM_FALLBACK);
+            assert.strictEqual(none.status, 'High Stress');
+        }
+    },
+    {
+        name: 'A germination-sourced Overall is judged against the germination window',
+        fn: () => {
+            const f = healthScript.effectiveWindowDays;
+            const IND = 15;
+            // Non-overall cards always use their own window
+            assert.strictEqual(f('greenness', { overallSource: 'Germination' }, IND), IND);
+            assert.strictEqual(f('germination', {}, 30), 30);
+            // An indicator-derived Overall uses the indicator window
+            assert.strictEqual(f('overall', { overallSource: 'Indicators' }, IND), IND);
+            assert.strictEqual(f('overall', { overallSource: 'Pre-Germination' }, IND), IND);
+            // A germination-derived Overall uses the germination window (default 30 with
+            // no DOM input available), so a 20-day-old germination verdict is not wrongly
+            // excluded by the shorter 15-day indicator window.
+            assert.strictEqual(f('overall', { overallSource: 'Germination' }, IND), 30,
+                'In-window germination verdict follows the germination config');
+            assert.strictEqual(f('overall', { overallSource: healthScript.OVERALL_SOURCE_GERM_FALLBACK }, IND), 30,
+                'So does the no-health-data fallback');
+            assert.strictEqual(f('overall', null, IND), IND, 'No row: fall back to the given window');
         }
     },
 ];

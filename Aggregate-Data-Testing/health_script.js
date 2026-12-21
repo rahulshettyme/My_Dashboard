@@ -152,6 +152,12 @@ var HEALTH_MODE_V2 = 'cropMetricsV2';
 var OVERALL_HEALTH_CATEGORIES = ['Normal', 'Moderate Stress', 'High Stress'];
 var CROP_METRIC_CATEGORIES = ['Optimal', 'Sub-Optimal', 'Critical'];
 var GERM_WINDOW_EXCLUSION = 'Excluded (In Germination Window)';
+/**
+ * `overallSource` when the germination window has closed but no health data is available:
+ * the plot keeps its germination verdict until the next health capture arrives. Judged
+ * against the germination analysis window, not the indicator one.
+ */
+var OVERALL_SOURCE_GERM_FALLBACK = 'Germination (No Health Data)';
 
 /**
  * Default display mode. `v2Config` is the tenant-config payload for the crop-health
@@ -447,12 +453,27 @@ function resolveOverallHealthForPlot(res, mode, germinationLoaded) {
     }
 
     const parts = ['greenness', 'nitrogen', 'water'].map(t => getHealthMetricForPlot(res, t, mode));
+    const indicatorStatus = getOverallHealthStatus(parts.map(p => p.status));
+
+    // Rules 3/4 — once the window has closed it is always health data WHEN AVAILABLE.
+    // With no health data the plot keeps showing its germination verdict as the latest
+    // known state until the next health capture arrives, rather than dropping to No Data.
+    // The fallback is judged against the GERMINATION analysis window (tenant config, e.g.
+    // 30 days), not the shorter indicator window — see renderHealthCategoryKPI.
+    if (indicatorStatus === '-' && germinationLoaded) {
+        const g = getHealthMetricForPlot(res, 'germination', mode);
+        const gStatus = getOverallHealthStatus([germinationToMetricStatus(g.val)]);
+        if (gStatus !== '-') {
+            return { status: gStatus, date: g.date, source: OVERALL_SOURCE_GERM_FALLBACK };
+        }
+    }
+
     const times = parts
         .map(p => new Date(p.date).getTime())
         .filter(t => !isNaN(t));
     const latest = times.length ? new Date(Math.max.apply(null, times)).toISOString() : '-';
     return {
-        status: getOverallHealthStatus(parts.map(p => p.status)),
+        status: indicatorStatus,
         date: latest,
         source: 'Indicators'
     };
@@ -1708,6 +1729,20 @@ function handleHealthApplyFilter(type) {
     }
 }
 
+/**
+ * Analysis window to judge one plot's value against, in days. Only the Overall card
+ * differs: its value can come from germination (in-window, or as the no-health-data
+ * fallback), which is governed by the germination window rather than its own.
+ */
+function effectiveWindowDays(type, res, windowDays) {
+    if (type !== 'overall' || !res) return windowDays;
+    const src = res.overallSource;
+    if (src !== 'Germination' && src !== OVERALL_SOURCE_GERM_FALLBACK) return windowDays;
+    const germInput = (typeof document !== 'undefined') ? document.getElementById('health-germination-window') : null;
+    const germDays = germInput ? parseInt(germInput.value, 10) : NaN;
+    return isNaN(germDays) ? 30 : germDays;
+}
+
 function renderHealthCategoryKPI(type, results) {
     const sentinelOnly = document.getElementById('health-sentinel-only-toggle')?.checked || false;
     
@@ -1765,7 +1800,12 @@ function renderHealthCategoryKPI(type, results) {
         }
 
         const isHarvested = res.isHarvested === 'Yes';
-        const isWithinWindow = isWithinAnalysisWindow(date, windowDays);
+        // The Overall card mixes two sources with two different tenant-config windows:
+        // an indicator-derived verdict belongs to the indicator window (e.g. 15 days),
+        // a germination-derived one to the germination window (e.g. 30 days). Judging a
+        // germination verdict against the shorter window would wrongly exclude a plot
+        // that is still inside its configured germination period.
+        const isWithinWindow = isWithinAnalysisWindow(date, effectiveWindowDays(type, res, windowDays));
 
         let bucket = status;
         // Excluded: plots which are not harvested but outside the analysis window
@@ -3441,6 +3481,7 @@ if (typeof module !== 'undefined') {
         getGerminationColor,
         getPrEnabledPlots,
         getLatestPreGerminationStatus,
+        effectiveWindowDays,
         getHealthKpiResults,
         getPreGerminationForMode,
         hasV2Verdicts,
@@ -3490,6 +3531,7 @@ if (typeof module !== 'undefined') {
         HEALTH_MODE_RAW,
         HEALTH_MODE_V2,
         GERM_WINDOW_EXCLUSION,
+        OVERALL_SOURCE_GERM_FALLBACK,
         resolveUnitId,
         getDynamicFactor,
         getFallbackFactor,
