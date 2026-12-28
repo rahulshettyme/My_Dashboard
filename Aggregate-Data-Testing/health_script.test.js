@@ -6,7 +6,7 @@ const { selectYieldPredictionParameters, extractGrowthStageData } = require('../
 // Ratchets forward to tests.length after every task — represents "tests that existed
 // before the CURRENT task's changes", not a fixed historical constant. If this is not
 // bumped, "new" count keeps counting tests added in past sessions as if they were new.
-const baselineCount = 72;
+const baselineCount = 73;
 
 const tests = [
     {
@@ -2841,24 +2841,89 @@ const tests = [
         }
     },
     {
-        name: 'A germination-sourced Overall is judged against the germination window',
+        name: 'Overall spans the largest contributor window and has none of its own',
         fn: () => {
             const f = healthScript.effectiveWindowDays;
             const IND = 15;
-            // Non-overall cards always use their own window
+            // Non-overall cards always use their own window, untouched
             assert.strictEqual(f('greenness', { overallSource: 'Germination' }, IND), IND);
             assert.strictEqual(f('germination', {}, 30), 30);
-            // An indicator-derived Overall uses the indicator window
-            assert.strictEqual(f('overall', { overallSource: 'Indicators' }, IND), IND);
-            assert.strictEqual(f('overall', { overallSource: 'Pre-Germination' }, IND), IND);
-            // A germination-derived Overall uses the germination window (default 30 with
-            // no DOM input available), so a 20-day-old germination verdict is not wrongly
-            // excluded by the shorter 15-day indicator window.
-            assert.strictEqual(f('overall', { overallSource: 'Germination' }, IND), 30,
-                'In-window germination verdict follows the germination config');
-            assert.strictEqual(f('overall', { overallSource: healthScript.OVERALL_SOURCE_GERM_FALLBACK }, IND), 30,
-                'So does the no-health-data fallback');
-            assert.strictEqual(f('overall', null, IND), IND, 'No row: fall back to the given window');
+            assert.strictEqual(f('water', null, 7), 7);
+
+            // Overall ignores the passed window entirely: it is derived, the same for
+            // every plot, and never depends on which source produced the verdict.
+            // With no DOM inputs the defaults are vigor/nutrition/water 15, germination 30.
+            const derived = healthScript.getOverallWindowDays();
+            assert.strictEqual(derived, 30, 'max(15, 15, 15, 30)');
+            ['Indicators', 'Germination', 'Pre-Germination', healthScript.OVERALL_SOURCE_GERM_FALLBACK]
+                .forEach(src => assert.strictEqual(f('overall', { overallSource: src }, IND), derived,
+                    `Overall window is source-independent (${src})`));
+            assert.strictEqual(f('overall', null, IND), derived);
+
+            // The max tracks whichever contributor is configured longest
+            assert.strictEqual(healthScript.getOverallWindowDays(
+                { greenness: 15, nitrogen: 15, water: 15, germination: 30 }), 30);
+            assert.strictEqual(healthScript.getOverallWindowDays(
+                { greenness: 45, nitrogen: 15, water: 15, germination: 30 }), 45,
+                'A long indicator window wins over germination');
+            assert.strictEqual(healthScript.getOverallWindowDays(
+                { greenness: 10, nitrogen: 10, water: 10, germination: 10 }), 10);
+        }
+    },
+    {
+        name: 'Each Overall contributor is filtered by its OWN configured window',
+        fn: () => {
+            const V = 'cropMetricsV2';
+            const f = healthScript.resolveOverallHealthForPlot;
+            const daysAgo = (n) => {
+                const d = new Date();
+                d.setHours(0, 0, 0, 0);
+                d.setDate(d.getDate() - n);
+                return d.toISOString();
+            };
+            // Tenant config: indicators 15 days, germination 30 days
+            const W = { greenness: 15, nitrogen: 15, water: 15, germination: 30 };
+
+            // Vigor is stale (20d) but Nutrition and Water are fresh (5d).
+            // The stale Critical must NOT drag the roll-up to High Stress.
+            const mixed = {
+                isPreGermination: 'No', isPreGerminationV2: 'No', inGerminationWindow: 'No',
+                planetV2Date: daysAgo(20), planetVigor: 'critical',
+                sentinelV2Date: daysAgo(5), sentinelNutrition: 'optimal', sentinelWaterStatus: 'optimal',
+                sentinelVigor: '-',
+                planetGermination: '-', planetGermDate: '-', sentinelGermination: '-', plGermination: '-'
+            };
+            assert.strictEqual(f(mixed, V, true, W).status, 'Normal',
+                'An out-of-window indicator is dropped, not counted as stress');
+            assert.strictEqual(f(mixed, V, true, null).status, 'High Stress',
+                'Without a window map nothing is filtered (back-compatible)');
+
+            // A harvested plot keeps its last values regardless of age
+            assert.strictEqual(f(Object.assign({}, mixed, { isHarvested: 'Yes' }), V, true, W).status,
+                'High Stress', 'Harvested plots bypass the window, as the cards do');
+
+            // Germination gets its own, longer window: a 25-day-old verdict still counts
+            // for the no-health-data fallback even though the indicator window is 15.
+            const germOnly = {
+                isPreGermination: 'No', isPreGerminationV2: 'No', inGerminationWindow: 'No',
+                planetV2Date: '-', sentinelV2Date: '-',
+                sentinelVigor: '-', sentinelNutrition: '-', sentinelWaterStatus: '-',
+                planetGermination: 'Need Attention', planetGermDate: daysAgo(25),
+                sentinelGermination: '-', plGermination: '-'
+            };
+            const fb = f(germOnly, V, true, W);
+            assert.strictEqual(fb.status, 'High Stress', '25 days is inside the 30-day germination window');
+            assert.strictEqual(fb.source, healthScript.OVERALL_SOURCE_GERM_FALLBACK);
+
+            // Past the germination window it drops out too
+            assert.strictEqual(
+                f(Object.assign({}, germOnly, { planetGermDate: daysAgo(40) }), V, true, W).status, '-',
+                '40 days is outside the 30-day germination window');
+
+            // In-window germination (rule 2) is filtered by the same germination window
+            const inWin = Object.assign({}, germOnly, { inGerminationWindow: 'Yes' });
+            assert.strictEqual(f(inWin, V, true, W).status, 'High Stress');
+            assert.strictEqual(f(Object.assign({}, inWin, { planetGermDate: daysAgo(40) }), V, true, W).status, '-');
         }
     },
 ];

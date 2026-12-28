@@ -538,10 +538,11 @@
                         style="margin-bottom: 1rem; padding: 0.5rem; background: rgba(99, 102, 241, 0.03); border: 1px solid rgba(99, 102, 241, 0.15); border-radius: 6px;">
                         <div style="display: flex; align-items: center; justify-content: space-between; gap: 0.5rem;">
                             <span style="font-size: 0.8rem; color: var(--text-secondary); font-weight: 500;">Analysis
-                                Window (Days)</span>
+                                Window (Days) <span style="font-weight:400; opacity:0.75;">— derived (largest)</span></span>
                             <div style="display: flex; gap: 0.25rem; align-items: center;">
-                                <input type="number" id="health-overall-window" value="15" min="1"
-                                    style="width: 55px; padding: 0.25rem; font-size: 0.8rem; border-radius: 4px; border: 1px solid var(--border-color); background: rgba(0,0,0,0.2); color: var(--text-primary); text-align: center;">
+                                <input type="number" id="health-overall-window" value="30" min="1" readonly
+                                    title="Derived: the largest configured indicator window. Each indicator is filtered by its own window before the roll-up."
+                                    style="width: 55px; opacity: 0.75; cursor: not-allowed; padding: 0.25rem; font-size: 0.8rem; border-radius: 4px; border: 1px solid var(--border-color); background: rgba(0,0,0,0.2); color: var(--text-primary); text-align: center;">
                                 <button onclick="handleHealthApplyFilter('overall')"
                                     style="padding: 0.25rem 0.5rem; font-size: 0.75rem; border-radius: 4px; background: #06b6d4; border: none; color: white; cursor: pointer; font-weight: 600;">Apply
                                     Filter</button>
@@ -695,7 +696,7 @@
                             style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.75rem;">
                             <label
                                 style="display: flex; align-items: center; gap: 0.35rem; font-size: 0.8rem; color: var(--text-secondary); cursor: pointer; font-weight: 600;">
-                                <input type="checkbox" id="health-germination-only-planet"
+                                <input type="checkbox" id="health-germination-only-planet" checked
                                     onchange="handleHealthApplyFilter('germination')">
                                 <span>Consider only Planet</span>
                             </label>

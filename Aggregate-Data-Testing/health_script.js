@@ -159,6 +159,37 @@ var GERM_WINDOW_EXCLUSION = 'Excluded (In Germination Window)';
  */
 var OVERALL_SOURCE_GERM_FALLBACK = 'Germination (No Health Data)';
 
+/** Fallbacks when a card's window input is missing or unreadable. */
+var HEALTH_DEFAULT_WINDOW_DAYS = { greenness: 15, nitrogen: 15, water: 15, germination: 30 };
+
+/** The analysis window configured for one card type, in days. */
+function getHealthWindowDays(type) {
+    const el = (typeof document !== 'undefined') ? document.getElementById(`health-${type}-window`) : null;
+    const v = el ? parseInt(el.value, 10) : NaN;
+    if (!isNaN(v) && v > 0) return v;
+    return HEALTH_DEFAULT_WINDOW_DAYS[type] || 15;
+}
+
+/** Every contributor's configured window, read once per render. */
+function buildHealthWindowDaysMap() {
+    return {
+        greenness: getHealthWindowDays('greenness'),
+        nitrogen: getHealthWindowDays('nitrogen'),
+        water: getHealthWindowDays('water'),
+        germination: getHealthWindowDays('germination')
+    };
+}
+
+/**
+ * Overall has no window of its own: it spans the LARGEST configured contributor
+ * window, because each contributor is already filtered by its own window before the
+ * roll-up. Anything inside its own window is therefore inside this one too.
+ */
+function getOverallWindowDays(windowDaysMap) {
+    const m = windowDaysMap || buildHealthWindowDaysMap();
+    return Math.max(m.greenness, m.nitrogen, m.water, m.germination);
+}
+
 /**
  * Default display mode. `v2Config` is the tenant-config payload for the crop-health
  * revamp (not yet wired to a live key — pass null until backend names one);
@@ -431,8 +462,20 @@ function getHealthMetricForPlot(res, type, mode) {
  * germination alone; once the window closes it is judged on the three satellite
  * indicators. When germination data was not loaded, the three indicators are used.
  */
-function resolveOverallHealthForPlot(res, mode, germinationLoaded) {
+function resolveOverallHealthForPlot(res, mode, germinationLoaded, windowDaysMap) {
     if (!res || mode !== HEALTH_MODE_V2) return { status: '-', date: '-', source: '-' };
+
+    // Each contributor counts only while its OWN configured window is open: Crop Vigor
+    // by the vigor window, germination by the germination window, and so on. Overall is
+    // then just the aggregate of whatever is still in date. A harvested plot keeps its
+    // last values, matching the card-level rule.
+    const harvested = res.isHarvested === 'Yes';
+    const inOwnWindow = (type, date) => {
+        if (!windowDaysMap || harvested) return true;
+        const days = windowDaysMap[type];
+        if (!days) return true;
+        return isWithinAnalysisWindow(date, days);
+    };
 
     // Rule 1 — during pre-germination nothing is considered, for the plot status as
     // well as for aggregation. The API can still score a pre-germination capture, so
@@ -445,14 +488,18 @@ function resolveOverallHealthForPlot(res, mode, germinationLoaded) {
 
     if (germinationLoaded && res.inGerminationWindow === 'Yes') {
         const g = getHealthMetricForPlot(res, 'germination', mode);
+        const gIn = inOwnWindow('germination', g.date);
         return {
-            status: getOverallHealthStatus([germinationToMetricStatus(g.val)]),
+            status: gIn ? getOverallHealthStatus([germinationToMetricStatus(g.val)]) : '-',
             date: g.date,
             source: 'Germination'
         };
     }
 
-    const parts = ['greenness', 'nitrogen', 'water'].map(t => getHealthMetricForPlot(res, t, mode));
+    const parts = ['greenness', 'nitrogen', 'water']
+        .map(t => ({ t, m: getHealthMetricForPlot(res, t, mode) }))
+        .filter(x => inOwnWindow(x.t, x.m.date))
+        .map(x => x.m);
     const indicatorStatus = getOverallHealthStatus(parts.map(p => p.status));
 
     // Rules 3/4 — once the window has closed it is always health data WHEN AVAILABLE.
@@ -462,7 +509,9 @@ function resolveOverallHealthForPlot(res, mode, germinationLoaded) {
     // 30 days), not the shorter indicator window — see renderHealthCategoryKPI.
     if (indicatorStatus === '-' && germinationLoaded) {
         const g = getHealthMetricForPlot(res, 'germination', mode);
-        const gStatus = getOverallHealthStatus([germinationToMetricStatus(g.val)]);
+        const gStatus = inOwnWindow('germination', g.date)
+            ? getOverallHealthStatus([germinationToMetricStatus(g.val)])
+            : '-';
         if (gStatus !== '-') {
             return { status: gStatus, date: g.date, source: OVERALL_SOURCE_GERM_FALLBACK };
         }
@@ -851,10 +900,12 @@ function summarizeAppComparison(results, mode) {
 }
 
 /** Stamps overallHealth / overallDate / overallSource / healthTrend before rendering. */
-function decorateOverallHealth(results, mode, germinationLoaded) {
+function decorateOverallHealth(results, mode, germinationLoaded, windowDaysMap) {
     if (!Array.isArray(results)) return results;
+    const windows = windowDaysMap || ((mode === HEALTH_MODE_V2 && typeof document !== 'undefined')
+        ? buildHealthWindowDaysMap() : null);
     results.forEach(res => {
-        const o = resolveOverallHealthForPlot(res, mode, germinationLoaded);
+        const o = resolveOverallHealthForPlot(res, mode, germinationLoaded, windows);
         res.overallHealth = o.status;
         res.overallDate = o.date;
         res.overallSource = o.source;
@@ -1731,16 +1782,16 @@ function handleHealthApplyFilter(type) {
 
 /**
  * Analysis window to judge one plot's value against, in days. Only the Overall card
- * differs: its value can come from germination (in-window, or as the no-health-data
- * fallback), which is governed by the germination window rather than its own.
+ * differs: it spans the largest configured contributor window instead of a window of
+ * its own, because its contributors are filtered individually before the roll-up.
  */
 function effectiveWindowDays(type, res, windowDays) {
-    if (type !== 'overall' || !res) return windowDays;
-    const src = res.overallSource;
-    if (src !== 'Germination' && src !== OVERALL_SOURCE_GERM_FALLBACK) return windowDays;
-    const germInput = (typeof document !== 'undefined') ? document.getElementById('health-germination-window') : null;
-    const germDays = germInput ? parseInt(germInput.value, 10) : NaN;
-    return isNaN(germDays) ? 30 : germDays;
+    if (type !== 'overall') return windowDays;
+    // Overall has no window of its own. Its contributors were each filtered by their
+    // own window in resolveOverallHealthForPlot, so overallDate is already in date;
+    // spanning the largest window keeps this check a safety net rather than a second,
+    // stricter filter that would wrongly exclude a long-window contributor.
+    return getOverallWindowDays();
 }
 
 function renderHealthCategoryKPI(type, results) {
@@ -1749,7 +1800,16 @@ function renderHealthCategoryKPI(type, results) {
     // Read the window input for this type:
     const windowInputId = `health-${type}-window`;
     const windowInput = document.getElementById(windowInputId);
-    const windowDays = windowInput ? parseInt(windowInput.value, 10) : (type === 'germination' ? 30 : 15);
+    let windowDays = windowInput ? parseInt(windowInput.value, 10) : (type === 'germination' ? 30 : 15);
+    if (type === 'overall') {
+        // Derived, not configurable: the largest indicator/germination window.
+        windowDays = getOverallWindowDays();
+        if (windowInput) {
+            windowInput.value = windowDays;
+            windowInput.readOnly = true;
+            windowInput.title = 'Derived: the largest configured indicator window. Each indicator is filtered by its own window before the roll-up.';
+        }
+    }
 
     // Display the date window range
     const dateWindowEl = document.getElementById(`health-${type}-date-window`);
@@ -3482,6 +3542,10 @@ if (typeof module !== 'undefined') {
         getPrEnabledPlots,
         getLatestPreGerminationStatus,
         effectiveWindowDays,
+        getHealthWindowDays,
+        buildHealthWindowDaysMap,
+        getOverallWindowDays,
+        HEALTH_DEFAULT_WINDOW_DAYS,
         getHealthKpiResults,
         getPreGerminationForMode,
         hasV2Verdicts,
