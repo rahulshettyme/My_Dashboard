@@ -6,7 +6,7 @@ const { selectYieldPredictionParameters, extractGrowthStageData } = require('../
 // Ratchets forward to tests.length after every task — represents "tests that existed
 // before the CURRENT task's changes", not a fixed historical constant. If this is not
 // bumped, "new" count keeps counting tests added in past sessions as if they were new.
-const baselineCount = 73;
+const baselineCount = 74;
 
 const tests = [
     {
@@ -2938,6 +2938,38 @@ const tests = [
             const inWin = Object.assign({}, germOnly, { inGerminationWindow: 'Yes' });
             assert.strictEqual(f(inWin, V, true, W).status, 'High Stress');
             assert.strictEqual(f(Object.assign({}, inWin, { planetGermDate: daysAgo(40) }), V, true, W).status, '-');
+        }
+    },
+    {
+        name: 'isV1OnlyPlot identifies plots the V2 revamp has not reached',
+        fn: () => {
+            const f = healthScript.isV1OnlyPlot;
+            const card = { overall: 'Normal' };
+
+            // Has its own scored V2 data -> never V1-only, card or not
+            assert.strictEqual(f({ metricsShape: 'v2' }, true), false);
+            assert.strictEqual(f({ metricsShape: 'v2', appSummary: null }, true), false,
+                'Own V2 data is enough even with no app card');
+
+            // No V2 data and no card -> the "No card" rows in the screenshot
+            assert.strictEqual(f({ metricsShape: 'legacy', appSummary: null }, true), true);
+            assert.strictEqual(f({ metricsShape: 'empty' }, true), true);
+            assert.strictEqual(f({ metricsShape: 'none' }, true), true);
+
+            // No V2 data of our own but the app HAS a card -> still worth showing,
+            // that disagreement is exactly what the comparison column is for
+            assert.strictEqual(f({ metricsShape: 'none', appSummary: card }, true), false);
+            assert.strictEqual(f({ metricsShape: 'none', appSummary: { overall: '-' } }, true), true,
+                'An empty card does not count as a card');
+
+            // When the comparison feed was NOT loaded the card must be ignored,
+            // otherwise every plot looks cardless and the filter hides the whole table
+            assert.strictEqual(f({ metricsShape: 'v2', appSummary: null }, false), false,
+                'V2 plots stay visible when the app feed is off');
+            assert.strictEqual(f({ metricsShape: 'none', appSummary: card }, false), true,
+                'With the feed off the decision rests on our own V2 data alone');
+
+            assert.strictEqual(f(null, true), false, 'A missing row is not hidden');
         }
     },
 ];

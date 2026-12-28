@@ -589,6 +589,21 @@ function hasLegacyDeviations(record) {
 }
 
 /** `trend` from the app card, mapped to our labels. */
+/**
+ * A "V1-only" plot has no Crop Health V2 data at all: no scored V2 capture of its own
+ * and no app card (the "No card" rows). These are plots the revamp has not reached, so
+ * they carry no V2 verdict to validate and only add noise to the base table.
+ *
+ * The app card is only consulted when the comparison feed was actually loaded —
+ * otherwise every plot would look cardless and the filter would hide the whole table.
+ */
+function isV1OnlyPlot(res, appLoaded) {
+    if (!res) return false;
+    if (res.metricsShape === 'v2') return false;
+    if (appLoaded && res.appSummary && res.appSummary.overall && res.appSummary.overall !== '-') return false;
+    return true;
+}
+
 function mapAppTrend(val) {
     if (val === undefined || val === null || val === '') return '-';
     const v = String(val).toUpperCase().trim();
@@ -2185,6 +2200,17 @@ function renderHealthSatelliteTable(results) {
 
     let displayResults = hideHarvested ? filteredResults.filter(r => r.isHarvested !== 'Yes') : filteredResults;
 
+    // Hide plots the V2 revamp has not reached ("No card" rows). On by default: they
+    // carry no V2 verdict to validate. Only applied in V2 mode, where the distinction
+    // exists at all.
+    const hideV1Only = document.getElementById('health-hide-v1-plots')?.checked ?? true;
+    let hiddenV1Count = 0;
+    if (mode === HEALTH_MODE_V2 && hideV1Only) {
+        const before = displayResults.length;
+        displayResults = displayResults.filter(r => !isV1OnlyPlot(r, !!showApp));
+        hiddenV1Count = before - displayResults.length;
+    }
+
     // Overall must be stamped before the comparison filter/banner can use it
     decorateOverallHealth(displayResults, mode, !!showGermination);
     if (showApp && mismatchOnly) {
@@ -2234,14 +2260,24 @@ function renderHealthSatelliteTable(results) {
         `;
     }
 
+    // Say what was hidden, so an empty-looking table is never a mystery
+    const hiddenNoticeHtml = hiddenV1Count > 0 ? `
+        <div style="margin-top: 0.75rem; padding: 0.5rem 0.75rem; border-radius: 6px; font-size: 0.8rem;
+                    background: rgba(148, 163, 184, 0.08); border: 1px solid rgba(148, 163, 184, 0.25);
+                    color: var(--text-secondary);">
+            <i class="fas fa-eye-slash"></i> ${hiddenV1Count} V1-only plot${hiddenV1Count === 1 ? '' : 's'} hidden
+            (no Crop Health V2 data). Untick <strong>Hide only V1 plots</strong> to show them.
+        </div>` : '';
+
     if (displayResults.length === 0) {
-        container.innerHTML = filterBannerHtml + '<p style="text-align: center; padding: 2rem; color: var(--text-secondary);">No plots matching the active filter.</p>';
+        container.innerHTML = filterBannerHtml + hiddenNoticeHtml +
+            '<p style="text-align: center; padding: 2rem; color: var(--text-secondary);">No plots matching the active filter.</p>';
         return;
     }
 
     const th = (label) => `<th style="padding: 1rem; border-bottom: 2px solid #06b6d4;">${label}</th>`;
 
-    let html = filterBannerHtml + `
+    let html = filterBannerHtml + hiddenNoticeHtml + `
         <div class="metrics-grid" style="grid-template-columns: 1fr; margin-top: 1rem;">
             <div class="metric-card" style="padding: 0; overflow-x: auto;">
                 <table style="width: 100%; border-collapse: collapse; font-size: 0.85rem;">
@@ -3551,6 +3587,7 @@ if (typeof module !== 'undefined') {
         getPreGerminationForMode,
         hasV2Verdicts,
         hasLegacyDeviations,
+        isV1OnlyPlot,
         mapAppTrend,
         buildHealthHistory,
         computeHealthTrend,

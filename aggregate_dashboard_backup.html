@@ -774,13 +774,23 @@
                         style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem;">
                         <h3 style="margin: 0; font-size: 1.1rem; font-weight: 600; color: var(--text-primary);">Base
                             Plot Level Analysis - Detail Table</h3>
-                        <label class="toggle-container"
-                            style="display: flex; align-items: center; gap: 0.5rem; cursor: pointer;">
-                            <input type="checkbox" id="health-hide-harvested-base-table"
-                                onchange="handleHealthBaseTableToggleChange()">
-                            <span style="color: var(--text-primary); font-size: 0.9rem; font-weight: 500;">Hide
-                                harvested plots</span>
-                        </label>
+                        <div style="display: flex; align-items: center; gap: 1.25rem;">
+                            <label class="toggle-container"
+                                title="Hides plots with no Crop Health V2 data (the &quot;No card&quot; rows). On by default."
+                                style="display: flex; align-items: center; gap: 0.5rem; cursor: pointer;">
+                                <input type="checkbox" id="health-hide-v1-plots" checked
+                                    onchange="handleHealthBaseTableToggleChange()">
+                                <span style="color: var(--text-primary); font-size: 0.9rem; font-weight: 500;">Hide
+                                    only V1 plots</span>
+                            </label>
+                            <label class="toggle-container"
+                                style="display: flex; align-items: center; gap: 0.5rem; cursor: pointer;">
+                                <input type="checkbox" id="health-hide-harvested-base-table"
+                                    onchange="handleHealthBaseTableToggleChange()">
+                                <span style="color: var(--text-primary); font-size: 0.9rem; font-weight: 500;">Hide
+                                    harvested plots</span>
+                            </label>
+                        </div>
                     </div>
                     <div id="health-table-container"></div>
                 </div>
