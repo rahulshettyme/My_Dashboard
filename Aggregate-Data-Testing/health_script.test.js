@@ -6,7 +6,7 @@ const { selectYieldPredictionParameters, extractGrowthStageData } = require('../
 // Ratchets forward to tests.length after every task — represents "tests that existed
 // before the CURRENT task's changes", not a fixed historical constant. If this is not
 // bumped, "new" count keeps counting tests added in past sessions as if they were new.
-const baselineCount = 75;
+const baselineCount = 77;
 
 const tests = [
     {
@@ -3021,6 +3021,79 @@ const tests = [
                 healthScript.filterResultsByPlotSearch(rows, 'Zoom A 2').map(r => r.caId), ['5994659'],
                 'and a multi-word name finds just that plot');
             assert.deepStrictEqual(healthScript.filterResultsByPlotSearch(null, 'x'), []);
+        }
+    },
+    {
+        name: 'Base-table status filters AND together across columns',
+        fn: () => {
+            const V = 'cropMetricsV2';
+            const m = healthScript.matchesStatusFilters;
+            const row = {
+                overallHealth: 'High Stress', inGerminationWindow: 'No',
+                isPreGermination: 'No', isPreGerminationV2: 'No', planetV2Date: '-',
+                sentinelV2Date: '2026-12-20T00:00:00Z',
+                sentinelVigor: 'critical', sentinelNutrition: 'optimal', sentinelWaterStatus: '-'
+            };
+
+            // No filter set -> everything passes
+            assert.strictEqual(m(row, {}, V), true);
+            assert.strictEqual(m(row, { overall: '', greenness: '' }, V), true, 'Blank means All');
+            assert.strictEqual(m(row, null, V), true);
+
+            // Single column
+            assert.strictEqual(m(row, { overall: 'High Stress' }, V), true);
+            assert.strictEqual(m(row, { overall: 'Normal' }, V), false);
+            assert.strictEqual(m(row, { greenness: 'Critical' }, V), true);
+
+            // Columns AND, so a tester can isolate a driving combination
+            assert.strictEqual(m(row, { overall: 'High Stress', greenness: 'Critical' }, V), true);
+            assert.strictEqual(m(row, { overall: 'High Stress', greenness: 'Optimal' }, V), false,
+                'One failing column rejects the row');
+
+            // Every empty form of a status collapses to the single No Data bucket
+            const n = healthScript.normalizeFilterStatus;
+            [undefined, null, '', '-'].forEach(v =>
+                assert.strictEqual(n(v), healthScript.HEALTH_NO_DATA_FILTER, `${JSON.stringify(v)} -> No Data`));
+            assert.strictEqual(n('Critical'), 'Critical');
+            assert.strictEqual(healthScript.getRowStatusForFilter(row, 'water', V), 'No Data',
+                'A missing Crop Water Status reads as No Data, not as a blank that matches nothing');
+            assert.strictEqual(m(row, { water: 'No Data' }, V), true);
+            assert.strictEqual(m(row, { water: 'Optimal' }, V), false);
+
+            // Counting drives the "Clear N" button
+            const c = healthScript.countActiveStatusFilters;
+            assert.strictEqual(c({ overall: '', greenness: '' }), 0);
+            assert.strictEqual(c({ overall: 'Normal', greenness: '' }), 1);
+            assert.strictEqual(c({ overall: 'Normal', greenness: 'Critical', water: 'Optimal' }), 3);
+            assert.strictEqual(c(null), 0);
+
+            // List filter
+            const rows = [row, Object.assign({}, row, { overallHealth: 'Normal' })];
+            assert.strictEqual(healthScript.filterResultsByStatus(rows, { overall: 'Normal' }, V).length, 1);
+            assert.strictEqual(healthScript.filterResultsByStatus(rows, {}, V).length, 2);
+            assert.deepStrictEqual(healthScript.filterResultsByStatus(null, {}, V), []);
+        }
+    },
+    {
+        name: 'Status filter columns follow the display mode',
+        fn: () => {
+            const g = healthScript.getStatusFilterTypes;
+            // Overall only exists in V2 mode
+            assert.deepStrictEqual(g('cropMetricsV2', false), ['overall', 'greenness', 'nitrogen', 'water']);
+            assert.deepStrictEqual(g('cropMetricsV2', true),
+                ['overall', 'greenness', 'nitrogen', 'water', 'germination']);
+            assert.deepStrictEqual(g('legacy', false), ['greenness', 'nitrogen', 'water']);
+            assert.deepStrictEqual(g('rawIndex', true), ['greenness', 'nitrogen', 'water', 'germination']);
+
+            // The options offered per column are the mode's own categories
+            assert.deepStrictEqual(healthScript.getHealthCategories('greenness', 'cropMetricsV2'),
+                ['Optimal', 'Sub-Optimal', 'Critical']);
+            assert.deepStrictEqual(healthScript.getHealthCategories('greenness', 'legacy'),
+                ['Normal', 'Early Symptoms Noted', 'Plots Need Attention']);
+            assert.deepStrictEqual(healthScript.getHealthCategories('overall', 'cropMetricsV2'),
+                ['Normal', 'Moderate Stress', 'High Stress']);
+            assert.deepStrictEqual(healthScript.getHealthCategories('germination', 'cropMetricsV2'),
+                ['Good', 'Moderate', 'Need Attention']);
         }
     },
 ];

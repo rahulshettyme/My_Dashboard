@@ -604,6 +604,64 @@ function hasLegacyDeviations(record) {
  * every row containing "a" or "2". Use commas (or newlines) to OR several terms, which
  * is what a pasted list of plot names or CA IDs looks like.
  */
+/** Base-table status filters, one per column. '' means "All". Survives re-renders. */
+var healthTableStatusFilters = { overall: '', greenness: '', nitrogen: '', water: '', germination: '' };
+
+var HEALTH_NO_DATA_FILTER = 'No Data';
+
+/** A status as the filter compares it: every empty form collapses to 'No Data'. */
+function normalizeFilterStatus(val) {
+    if (val === undefined || val === null || val === '' || val === '-') return HEALTH_NO_DATA_FILTER;
+    return val;
+}
+
+/** The status a row currently shows for one column, under the active mode. */
+function getRowStatusForFilter(res, type, mode) {
+    if (!res) return HEALTH_NO_DATA_FILTER;
+    if (type === 'overall') return normalizeFilterStatus(res.overallHealth);
+    const m = getHealthMetricForPlot(res, type, mode);
+    return normalizeFilterStatus(m && m.status);
+}
+
+/**
+ * Status filters AND together, so a tester can ask for e.g. Crop Vigor Critical AND
+ * Overall High Stress and see only the plots driving that combination.
+ */
+function matchesStatusFilters(res, filters, mode) {
+    if (!filters) return true;
+    return Object.keys(filters).every(type => {
+        const want = filters[type];
+        if (!want) return true;
+        return getRowStatusForFilter(res, type, mode) === normalizeFilterStatus(want);
+    });
+}
+
+function filterResultsByStatus(results, filters, mode) {
+    if (!Array.isArray(results)) return [];
+    return results.filter(r => matchesStatusFilters(r, filters, mode));
+}
+
+function countActiveStatusFilters(filters) {
+    if (!filters) return 0;
+    return Object.keys(filters).filter(k => !!filters[k]).length;
+}
+
+/** Which columns offer a status filter, given the mode and what is on screen. */
+function getStatusFilterTypes(mode, showGermination) {
+    const types = (mode === HEALTH_MODE_V2) ? ['overall', 'greenness', 'nitrogen', 'water'] : ['greenness', 'nitrogen', 'water'];
+    return showGermination ? types.concat('germination') : types;
+}
+
+function handleHealthStatusFilterChange(type, value) {
+    healthTableStatusFilters[type] = value || '';
+    if (currentHealthResults) renderHealthSatelliteTable(currentHealthResults);
+}
+
+function clearHealthStatusFilters() {
+    Object.keys(healthTableStatusFilters).forEach(k => { healthTableStatusFilters[k] = ''; });
+    if (currentHealthResults) renderHealthSatelliteTable(currentHealthResults);
+}
+
 function matchesPlotSearch(res, query) {
     if (!query || !String(query).trim()) return true;
     if (!res) return false;
@@ -2246,6 +2304,15 @@ function renderHealthSatelliteTable(results) {
         displayResults = displayResults.filter(r => compareHealthToApp(r.overallHealth, r.appSummary && r.appSummary.overall) === 'Mismatch');
     }
 
+    // Status filters run here, after decorateOverallHealth has stamped overallHealth:
+    // the Overall filter reads that field, so it must not run before it exists.
+    const statusFilterCount = countActiveStatusFilters(healthTableStatusFilters);
+    const beforeStatus = displayResults.length;
+    if (statusFilterCount > 0) {
+        displayResults = filterResultsByStatus(displayResults, healthTableStatusFilters, mode);
+    }
+    const statusHid = beforeStatus - displayResults.length;
+
     let filterBannerHtml = '';
     if (activeHealthFilter) {
         const displayType = getHealthTypeLabel(activeHealthFilter.type, mode);
@@ -2290,6 +2357,52 @@ function renderHealthSatelliteTable(results) {
     }
 
     // Say what was hidden, so an empty-looking table is never a mystery
+    // Status filter bar, built here rather than in the static HTML because the columns
+    // and their category names both depend on the active display mode.
+    const statusFilterBarHtml = (() => {
+        const types = getStatusFilterTypes(mode, !!showGermination);
+        const selects = types.map(t => {
+            const current = healthTableStatusFilters[t] || '';
+            const opts = [`<option value=""${current === '' ? ' selected' : ''}>All</option>`]
+                .concat(getHealthCategories(t, mode).map(c => {
+                    const label = getHealthCategoryLabel(t, mode, c);
+                    return `<option value="${c}"${current === c ? ' selected' : ''}>${label}</option>`;
+                }))
+                .concat([`<option value="${HEALTH_NO_DATA_FILTER}"${current === HEALTH_NO_DATA_FILTER ? ' selected' : ''}>No Data</option>`])
+                .join('');
+            const active = current !== '';
+            return `
+                <label style="display: flex; align-items: center; gap: 0.35rem; font-size: 0.78rem; color: var(--text-secondary);">
+                    <span style="white-space: nowrap;">${getHealthTypeLabel(t, mode)}</span>
+                    <select onchange="handleHealthStatusFilterChange('${t}', this.value)"
+                        style="padding: 0.25rem 0.4rem; font-size: 0.78rem; border-radius: 4px; color: var(--text-primary);
+                               background: rgba(0,0,0,0.25);
+                               border: 1px solid ${active ? '#06b6d4' : 'var(--border-color)'};">
+                        ${opts}
+                    </select>
+                </label>`;
+        }).join('');
+
+        return `
+            <div style="display: flex; align-items: center; gap: 0.9rem; flex-wrap: wrap; margin-top: 1rem;
+                        padding: 0.6rem 0.75rem; border-radius: 8px;
+                        background: rgba(6, 182, 212, 0.04); border: 1px solid rgba(6, 182, 212, 0.18);">
+                <span style="font-size: 0.78rem; font-weight: 700; color: var(--text-secondary); text-transform: uppercase; letter-spacing: 0.04em;">
+                    <i class="fas fa-filter"></i> Status
+                </span>
+                ${selects}
+                ${statusFilterCount > 0 ? `
+                    <button onclick="clearHealthStatusFilters()"
+                        style="padding: 0.25rem 0.6rem; font-size: 0.75rem; border-radius: 4px; background: transparent;
+                               border: 1px solid var(--border-color); color: var(--text-secondary); cursor: pointer;">
+                        Clear ${statusFilterCount}
+                    </button>
+                    <span style="font-size: 0.78rem; color: var(--text-secondary);">
+                        ${displayResults.length} of ${beforeStatus} plot${beforeStatus === 1 ? '' : 's'}${statusHid > 0 ? ` (${statusHid} filtered out)` : ''}
+                    </span>` : ''}
+            </div>`;
+    })();
+
     const searchNoticeHtml = (searchQuery && searchQuery.trim()) ? `
         <div style="margin-top: 0.75rem; padding: 0.5rem 0.75rem; border-radius: 6px; font-size: 0.8rem;
                     background: rgba(6, 182, 212, 0.08); border: 1px solid rgba(6, 182, 212, 0.3);
@@ -2308,7 +2421,7 @@ function renderHealthSatelliteTable(results) {
         </div>` : '';
 
     if (displayResults.length === 0) {
-        container.innerHTML = filterBannerHtml + searchNoticeHtml + hiddenNoticeHtml +
+        container.innerHTML = filterBannerHtml + statusFilterBarHtml + searchNoticeHtml + hiddenNoticeHtml +
             '<p style="text-align: center; padding: 2rem; color: var(--text-secondary);">No plots matching the active filter.</p>';
         return;
     }
@@ -2318,7 +2431,7 @@ function renderHealthSatelliteTable(results) {
     // show through once the header started overlapping them.
     const th = (label) => `<th class="health-th" style="padding: 1rem;">${label}</th>`;
 
-    let html = filterBannerHtml + searchNoticeHtml + hiddenNoticeHtml + `
+    let html = filterBannerHtml + statusFilterBarHtml + searchNoticeHtml + hiddenNoticeHtml + `
         <div class="metrics-grid" style="grid-template-columns: 1fr; margin-top: 1rem;">
             <div class="metric-card health-table-scroll" style="padding: 0; overflow: auto; max-height: 72vh;">
                 <table style="width: 100%; border-collapse: separate; border-spacing: 0; font-size: 0.85rem;">
@@ -3630,6 +3743,13 @@ if (typeof module !== 'undefined') {
         hasLegacyDeviations,
         isV1OnlyPlot,
         matchesPlotSearch,
+        matchesStatusFilters,
+        filterResultsByStatus,
+        getRowStatusForFilter,
+        normalizeFilterStatus,
+        countActiveStatusFilters,
+        getStatusFilterTypes,
+        HEALTH_NO_DATA_FILTER,
         filterResultsByPlotSearch,
         mapAppTrend,
         buildHealthHistory,
