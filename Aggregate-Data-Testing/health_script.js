@@ -865,9 +865,40 @@ function getSeverityBreakdown(results, mode, overallStatus) {
     return out;
 }
 
-/** Every bucket's breakdown, in display order. */
+/**
+ * Every bucket's breakdown, most severe FIRST. The panel leads with what needs
+ * attention; OVERALL_HEALTH_CATEGORIES keeps its own order for the pie legend.
+ */
 function getAllSeverityBreakdowns(results, mode) {
-    return OVERALL_HEALTH_CATEGORIES.map(st => getSeverityBreakdown(results, mode, st));
+    return OVERALL_HEALTH_CATEGORIES.slice().reverse().map(st => getSeverityBreakdown(results, mode, st));
+}
+
+/**
+ * How many of the three indicators actually carry a status for this plot.
+ *
+ * Fewer than 3 is normal and not an error: Crop Water Status is Sentinel-only, so a
+ * Planet-only plot has no water verdict, and an indicator outside its own analysis
+ * window drops out too. `getOverallHealthStatus` ignores missing contributors rather
+ * than treating them as stress, so a plot can be Normal on 2 optimal indicators and
+ * one No Data. That verdict is weaker evidence than one drawn from all three, which is
+ * why the panel reports it instead of leaving it to be discovered in the table.
+ */
+function getKnownIndicatorCount(res, mode) {
+    if (!res || mode !== HEALTH_MODE_V2) return 0;
+    return ['greenness', 'nitrogen', 'water']
+        .filter(t => getRowStatusForFilter(res, t, mode) !== HEALTH_NO_DATA_FILTER).length;
+}
+
+function isPartialCoverage(res, mode) {
+    const n = getKnownIndicatorCount(res, mode);
+    return n > 0 && n < 3;
+}
+
+/** Plots in one bucket judged on fewer than three indicators. */
+function countPartialCoverage(results, mode, overallStatus) {
+    if (!Array.isArray(results)) return 0;
+    return results.filter(r =>
+        (!overallStatus || r.overallHealth === overallStatus) && isPartialCoverage(r, mode)).length;
 }
 
 /**
@@ -924,10 +955,11 @@ function getDrivingIndicator(results, mode) {
 }
 
 /** Improving / Deteriorating / Stable counts across plots. */
-function summarizeHealthTrend(results) {
+function summarizeHealthTrend(results, overallStatus) {
     const out = { improving: 0, deteriorating: 0, stable: 0, unknown: 0 };
     if (!Array.isArray(results)) return out;
     results.forEach(res => {
+        if (overallStatus && res.overallHealth !== overallStatus) return;
         const t = res.healthTrend || '-';
         if (t === 'Improving') out.improving++;
         else if (t === 'Deteriorating') out.deteriorating++;
@@ -2178,9 +2210,9 @@ function renderHealthStressPanel(results, mode) {
             </div>
         </div>`;
 
-    const trendCell = (count, label, color, icon) => `
+    const trendCell = (count, label, color, icon, bucket) => `
         <div style="flex: 1; min-width: 120px; border-radius: 6px; padding: 0.3rem 0.4rem; margin: -0.3rem -0.4rem;
-                    transition: background 0.15s; ${clickable(count, `showHealthTrendDrillDown('${label}')`, `Show the ${count} ${label} plot(s)`)}
+                    transition: background 0.15s; ${clickable(count, `showHealthTrendDrillDown('${label}', '${bucket || ''}')`, `Show the ${count} ${bucket ? bucket + ' ' : ''}${label} plot(s)`)}
             onmouseover="this.style.background='rgba(255,255,255,0.05)'" onmouseout="this.style.background='transparent'">
             <div style="font-size: 1.5rem; font-weight: 700; color: var(--text-primary);">${String(count).padStart(2, '0')}
                 <span style="font-size: 0.75rem; font-weight: 500; color: var(--text-secondary);">Plots</span></div>
@@ -2193,26 +2225,47 @@ function renderHealthStressPanel(results, mode) {
         const color = getOverallHealthColor(b.status);
         const dot = { 3: ['#7f1d1d', '#92400e', '#065f46'], 2: ['#c2410c', '#b45309', '#059669'], 1: ['#f97316', '#f59e0b', '#34d399'] };
         const idx = OVERALL_HEALTH_CATEGORIES.indexOf(b.status);
-        const cell = (n, count) => sevCell(
-            count,
-            `${n}${n >= 3 ? '' : ''} indicator${n === 1 ? '' : 's'} ${b.driving}`,
-            dot[n][idx],
-            `showHealthSeverityDrillDown('${b.status}', ${n})`,
-            `Show the ${count} ${b.status} plot(s) with ${n} indicator(s) ${b.driving}`
-        );
+
+        // A Normal plot has nothing wrong to break down by severity — every indicator
+        // it has is Optimal — so that block shows how those plots are MOVING instead.
+        const isNormal = b.status === 'Normal';
+        const t = isNormal ? summarizeHealthTrend(results, b.status) : null;
+        const body = isNormal
+            ? `${trendCell(t.improving, 'Improving', '#10b981', '↗', b.status)}
+               ${trendCell(t.deteriorating, 'Deteriorating', '#ef4444', '↘', b.status)}
+               ${trendCell(t.stable, 'Stable', 'var(--text-secondary)', '→', b.status)}`
+            : [3, 2, 1].map(n => sevCell(
+                    n === 3 ? b.three : (n === 2 ? b.two : b.one),
+                    `${n} indicator${n === 1 ? '' : 's'} ${b.driving}`,
+                    dot[n][idx],
+                    `showHealthSeverityDrillDown('${b.status}', ${n})`,
+                    `Show the ${b.status} plot(s) with ${n} indicator(s) ${b.driving}`
+                )).join('');
+
+        // Why a bucket can hold a plot judged on fewer than three indicators.
+        const partial = countPartialCoverage(results, mode, b.status);
+        const partialNote = partial > 0 ? `
+            <div style="margin-top: 0.6rem; font-size: 0.72rem; color: var(--text-secondary); font-style: italic;">
+                <span style="cursor: pointer; text-decoration: underline dotted; text-underline-offset: 3px;"
+                    onclick="showHealthCoverageDrillDown('${b.status}')"
+                    title="Show these plots">${partial} of ${b.total}</span>
+                judged on fewer than 3 indicators (the rest are No Data — e.g. no Sentinel capture, so no Crop Water Status)
+            </div>` : '';
+
         return `
         <div style="border-bottom: 1px solid var(--border-color); padding-bottom: 0.9rem; margin-bottom: 0.9rem;">
             <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.6rem;">
                 <span style="font-weight: 700; color: ${color}; font-size: 0.95rem;">
-                    <i class="fas fa-circle-exclamation"></i> ${b.status} Plots</span>
+                    <i class="fas fa-${isNormal ? 'circle-check' : 'circle-exclamation'}"></i> ${b.status} Plots</span>
                 <span style="font-weight: 700; color: var(--text-primary);">${String(b.total).padStart(2, '0')} Plots</span>
             </div>
             <div style="font-size: 0.75rem; color: var(--text-secondary); font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 0.5rem;">
-                Severity Breakdown <span style="font-weight: 400; text-transform: none;">(indicators ${b.driving})</span>
+                ${isNormal
+                    ? 'Trend <span style="font-weight: 400; text-transform: none;">(vs previous observation)</span>'
+                    : `Severity Breakdown <span style="font-weight: 400; text-transform: none;">(indicators ${b.driving})</span>`}
             </div>
-            <div style="display: flex; gap: 1rem; flex-wrap: wrap;">
-                ${cell(3, b.three)}${cell(2, b.two)}${cell(1, b.one)}
-            </div>
+            <div style="display: flex; gap: 1rem; flex-wrap: wrap;">${body}</div>
+            ${partialNote}
         </div>`;
     };
 
@@ -2285,9 +2338,16 @@ function showHealthSeverityDrillDown(overallStatus, count) {
 }
 
 /** Drill-down from a Trend cell. */
-function showHealthTrendDrillDown(trend) {
+function showHealthTrendDrillDown(trend, overallStatus) {
     clearHealthTableNarrowing();
-    activeHealthFilter = { kind: 'trend', trend: trend };
+    activeHealthFilter = { kind: 'trend', trend: trend, overallStatus: overallStatus || '' };
+    revealHealthTable();
+}
+
+/** Drill-down from the partial-coverage note. */
+function showHealthCoverageDrillDown(overallStatus) {
+    clearHealthTableNarrowing();
+    activeHealthFilter = { kind: 'coverage', overallStatus: overallStatus || '' };
     revealHealthTable();
 }
 
@@ -2311,7 +2371,14 @@ function revealHealthTable() {
 function matchesPanelFilter(res, filter, mode) {
     if (!filter || !filter.kind) return true;
     if (filter.kind === 'severity') return matchesSeverityCell(res, mode, filter.overallStatus, filter.count);
-    if (filter.kind === 'trend') return (res.healthTrend || '-') === filter.trend;
+    if (filter.kind === 'trend') {
+        if (filter.overallStatus && res.overallHealth !== filter.overallStatus) return false;
+        return (res.healthTrend || '-') === filter.trend;
+    }
+    if (filter.kind === 'coverage') {
+        if (filter.overallStatus && res.overallHealth !== filter.overallStatus) return false;
+        return isPartialCoverage(res, mode);
+    }
     if (filter.kind === 'indicatorStatus') {
         // The driving-indicator count is "indicator at status, among plots in one
         // Overall bucket", so the drill-down must narrow on both to match the number.
@@ -2329,7 +2396,12 @@ function describePanelFilter(filter, mode) {
         const n = filter.count;
         return `${filter.overallStatus} — ${n}${n >= 3 ? '+' : ''} indicator${n === 1 ? '' : 's'} ${driving}`;
     }
-    if (filter.kind === 'trend') return `Trend: ${filter.trend}`;
+    if (filter.kind === 'trend') {
+        return filter.overallStatus ? `${filter.overallStatus} — Trend: ${filter.trend}` : `Trend: ${filter.trend}`;
+    }
+    if (filter.kind === 'coverage') {
+        return `${filter.overallStatus || 'Plots'} judged on fewer than 3 indicators`;
+    }
     if (filter.kind === 'indicatorStatus') {
         const base = `${getHealthTypeLabel(filter.type, mode)}: ${filter.status}`;
         return filter.overallStatus ? `${base} on ${filter.overallStatus} plots` : base;
@@ -3926,6 +3998,9 @@ if (typeof module !== 'undefined') {
         getSubOptimalIndicators,
         getSeverityBreakdown,
         getAllSeverityBreakdowns,
+        getKnownIndicatorCount,
+        isPartialCoverage,
+        countPartialCoverage,
         matchesSeverityCell,
         OVERALL_DRIVING_STATUS,
         getDrivingIndicator,

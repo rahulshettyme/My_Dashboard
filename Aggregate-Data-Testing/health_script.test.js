@@ -6,7 +6,7 @@ const { selectYieldPredictionParameters, extractGrowthStageData } = require('../
 // Ratchets forward to tests.length after every task — represents "tests that existed
 // before the CURRENT task's changes", not a fixed historical constant. If this is not
 // bumped, "new" count keeps counting tests added in past sessions as if they were new.
-const baselineCount = 79;
+const baselineCount = 81;
 
 const tests = [
     {
@@ -3123,8 +3123,8 @@ const tests = [
             });
 
             const all = healthScript.getAllSeverityBreakdowns(rows, V);
-            assert.deepStrictEqual(all.map(b => b.status), ['Normal', 'Moderate Stress', 'High Stress'],
-                'All three buckets, in display order');
+            assert.deepStrictEqual(all.map(b => b.status), ['High Stress', 'Moderate Stress', 'Normal'],
+                'Most severe first: the panel leads with what needs attention');
 
             const by = (st) => all.find(b => b.status === st);
             assert.deepStrictEqual(
@@ -3202,6 +3202,98 @@ const tests = [
             assert.strictEqual(d({ kind: 'indicatorStatus', type: 'greenness', status: 'Critical', overallStatus: 'High Stress' }, V),
                 'Crop Vigor: Critical on High Stress plots');
             assert.strictEqual(d(null, V), '');
+        }
+    },
+    {
+        name: 'A Normal plot can rest on fewer than three indicators',
+        fn: () => {
+            const V = 'cropMetricsV2';
+            // getOverallHealthStatus ignores missing contributors rather than treating
+            // them as stress, so Normal does NOT imply three Optimal indicators.
+            assert.strictEqual(healthScript.getOverallHealthStatus(['Optimal', 'Optimal', 'Optimal']), 'Normal');
+            assert.strictEqual(healthScript.getOverallHealthStatus(['Optimal', 'Optimal', '-']), 'Normal',
+                'Two Optimal and one No Data is still Normal');
+            assert.strictEqual(healthScript.getOverallHealthStatus(['Optimal', '-', '-']), 'Normal');
+            assert.strictEqual(healthScript.getOverallHealthStatus(['-', '-', '-']), '-',
+                'but nothing known at all is No Data, not Normal');
+
+            // The common cause: Crop Water Status is Sentinel-only, so a Planet-only
+            // plot has no water verdict at all.
+            const planetOnly = {
+                isHarvested: 'No', isPreGermination: 'No', isPreGerminationV2: 'No', inGerminationWindow: 'No',
+                planetV2Date: '2026-12-27T00:00:00Z', planetVigor: 'optimal', planetNutrition: 'optimal',
+                sentinelV2Date: '-', sentinelVigor: '-', sentinelNutrition: '-', sentinelWaterStatus: '-',
+                planetGermination: '-', planetGermDate: '-', sentinelGermination: '-', plGermination: '-'
+            };
+            healthScript.decorateOverallHealth([planetOnly], V, false, null);
+            assert.strictEqual(planetOnly.overallHealth, 'Normal');
+            assert.strictEqual(healthScript.getRowStatusForFilter(planetOnly, 'water', V),
+                healthScript.HEALTH_NO_DATA_FILTER, 'No Sentinel capture means no Crop Water Status');
+            assert.strictEqual(healthScript.getKnownIndicatorCount(planetOnly, V), 2);
+            assert.strictEqual(healthScript.isPartialCoverage(planetOnly, V), true);
+
+            // Full and empty coverage are both "not partial"
+            const full = Object.assign({}, planetOnly, {
+                sentinelV2Date: '2026-12-27T00:00:00Z', sentinelWaterStatus: 'optimal' });
+            healthScript.decorateOverallHealth([full], V, false, null);
+            assert.strictEqual(healthScript.getKnownIndicatorCount(full, V), 3);
+            assert.strictEqual(healthScript.isPartialCoverage(full, V), false);
+            const empty = Object.assign({}, planetOnly, { planetVigor: '-', planetNutrition: '-' });
+            assert.strictEqual(healthScript.getKnownIndicatorCount(empty, V), 0);
+            assert.strictEqual(healthScript.isPartialCoverage(empty, V), false,
+                'Nothing known is No Data, not partial coverage');
+
+            assert.strictEqual(healthScript.countPartialCoverage([planetOnly, full], V, 'Normal'), 1);
+            assert.strictEqual(healthScript.countPartialCoverage([planetOnly, full], V, 'High Stress'), 0);
+            assert.strictEqual(healthScript.countPartialCoverage(null, V), 0);
+        }
+    },
+    {
+        name: 'Panel leads with High Stress; Normal shows trend, scoped to its own plots',
+        fn: () => {
+            const V = 'cropMetricsV2';
+            const mk = (n, v, nu, w) => ({
+                plotName: 'P' + n, isHarvested: 'No', isPreGermination: 'No', isPreGerminationV2: 'No',
+                inGerminationWindow: 'No', planetV2Date: '2026-12-27T00:00:00Z',
+                planetVigor: v, planetNutrition: nu,
+                sentinelV2Date: w === '-' ? '-' : '2026-12-27T00:00:00Z',
+                sentinelVigor: '-', sentinelNutrition: '-', sentinelWaterStatus: w,
+                planetGermination: '-', planetGermDate: '-', sentinelGermination: '-', plGermination: '-'
+            });
+            const rows = [mk(1, 'critical', 'critical', 'critical'), mk(2, 'subOptimal', 'optimal', 'optimal'),
+                          mk(3, 'optimal', 'optimal', 'optimal'), mk(4, 'optimal', 'optimal', '-')];
+            healthScript.decorateOverallHealth(rows, V, false, null);
+            rows[0].healthTrend = 'Deteriorating';
+            rows[2].healthTrend = 'Improving';
+            rows[3].healthTrend = 'Stable';
+
+            assert.deepStrictEqual(healthScript.getAllSeverityBreakdowns(rows, V).map(b => b.status),
+                ['High Stress', 'Moderate Stress', 'Normal'], 'Most severe first');
+
+            // The Normal block's trend counts only Normal plots
+            const t = healthScript.summarizeHealthTrend(rows, 'Normal');
+            assert.deepStrictEqual({ i: t.improving, d: t.deteriorating, s: t.stable }, { i: 1, d: 0, s: 1 },
+                'The Deteriorating High Stress plot must not be counted here');
+            const all = healthScript.summarizeHealthTrend(rows);
+            assert.strictEqual(all.deteriorating, 1, 'The unscoped summary still sees every plot');
+
+            // Scoped trend cells open exactly their own rows
+            [['Improving', t.improving], ['Stable', t.stable], ['Deteriorating', t.deteriorating]].forEach(([lbl, c]) => {
+                const opened = rows.filter(r =>
+                    healthScript.matchesPanelFilter(r, { kind: 'trend', trend: lbl, overallStatus: 'Normal' }, V));
+                assert.strictEqual(opened.length, c, `Normal / ${lbl}`);
+            });
+            // Without a bucket the trend filter is global, as the panel's own section needs
+            assert.strictEqual(
+                rows.filter(r => healthScript.matchesPanelFilter(r, { kind: 'trend', trend: 'Deteriorating' }, V)).length, 1);
+
+            // Coverage drill-down
+            const cov = rows.filter(r => healthScript.matchesPanelFilter(r, { kind: 'coverage', overallStatus: 'Normal' }, V));
+            assert.deepStrictEqual(cov.map(r => r.plotName), ['P4']);
+            assert.strictEqual(healthScript.describePanelFilter({ kind: 'coverage', overallStatus: 'Normal' }, V),
+                'Normal judged on fewer than 3 indicators');
+            assert.strictEqual(healthScript.describePanelFilter({ kind: 'trend', trend: 'Stable', overallStatus: 'Normal' }, V),
+                'Normal — Trend: Stable');
         }
     },
 ];
