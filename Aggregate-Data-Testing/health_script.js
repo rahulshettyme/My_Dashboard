@@ -834,21 +834,52 @@ function getCriticalIndicators(res, mode) { return getIndicatorsAtStatus(res, mo
 function getSubOptimalIndicators(res, mode) { return getIndicatorsAtStatus(res, mode, 'Sub-Optimal'); }
 
 /**
- * High Stress plots bucketed by how many indicators are Critical (1 / 2 / 3),
- * mirroring the app's Severity Breakdown.
+ * The indicator status that puts a plot in each Overall bucket. A bucket's severity
+ * breakdown counts how many indicators sit at ITS driving status, so the same shape
+ * reads sensibly for all three: 3/2/1 Critical for High Stress, 3/2/1 Sub-Optimal for
+ * Moderate Stress, 3/2/1 Optimal for Normal.
  */
-function getSeverityBreakdown(results, mode) {
-    const out = { one: 0, two: 0, three: 0, total: 0 };
-    if (!Array.isArray(results)) return out;
+var OVERALL_DRIVING_STATUS = {
+    'High Stress': 'Critical',
+    'Moderate Stress': 'Sub-Optimal',
+    'Normal': 'Optimal'
+};
+
+/**
+ * Plots in one Overall bucket, grouped by how many indicators sit at that bucket's
+ * driving status (1 / 2 / 3), mirroring the app's Severity Breakdown.
+ */
+function getSeverityBreakdown(results, mode, overallStatus) {
+    const bucket = overallStatus || 'High Stress';
+    const wanted = OVERALL_DRIVING_STATUS[bucket];
+    const out = { one: 0, two: 0, three: 0, total: 0, status: bucket, driving: wanted || '-' };
+    if (!Array.isArray(results) || !wanted) return out;
     results.forEach(res => {
-        if (res.overallHealth !== 'High Stress') return;
+        if (res.overallHealth !== bucket) return;
         out.total++;
-        const n = getCriticalIndicators(res, mode).length;
+        const n = getIndicatorsAtStatus(res, mode, wanted).length;
         if (n >= 3) out.three++;
         else if (n === 2) out.two++;
         else if (n === 1) out.one++;
     });
     return out;
+}
+
+/** Every bucket's breakdown, in display order. */
+function getAllSeverityBreakdowns(results, mode) {
+    return OVERALL_HEALTH_CATEGORIES.map(st => getSeverityBreakdown(results, mode, st));
+}
+
+/**
+ * Does one plot belong in a severity cell? Used by both the panel counts and the
+ * drill-down, so a cell and the table it opens can never disagree.
+ */
+function matchesSeverityCell(res, mode, overallStatus, count) {
+    if (!res || res.overallHealth !== overallStatus) return false;
+    const wanted = OVERALL_DRIVING_STATUS[overallStatus];
+    if (!wanted) return false;
+    const n = getIndicatorsAtStatus(res, mode, wanted).length;
+    return count >= 3 ? n >= 3 : n === count;
 }
 
 /**
@@ -885,7 +916,10 @@ function getDrivingIndicator(results, mode) {
         label: getHealthTypeLabel(hit.type, mode),
         plots: hit.plots,
         pct: pool.length > 0 ? Math.round((hit.plots / pool.length) * 100) : 0,
-        basis: basis
+        basis: basis,
+        // What the count actually measures, so the drill-down can reproduce it exactly
+        indicatorStatus: basis.indexOf('Critical') === 0 ? 'Critical' : 'Sub-Optimal',
+        overallStatus: basis.indexOf('Critical') === 0 ? 'High Stress' : 'Moderate Stress'
     };
 }
 
@@ -2123,13 +2157,20 @@ function renderHealthStressPanel(results, mode) {
     const el = document.getElementById('health-stress-panel');
     if (!el) return;
 
-    const sev = getSeverityBreakdown(results, mode);
+    const breakdowns = getAllSeverityBreakdowns(results, mode);
     const trend = summarizeHealthTrend(results);
     const driver = getDrivingIndicator(results, mode);
-    const highCount = results.filter(r => r.overallHealth === 'High Stress').length;
 
-    const sevCell = (count, label, color) => `
-        <div style="flex: 1; min-width: 120px;">
+    // Every number opens the base table on exactly the rows it counts. A zero is not
+    // clickable: there is nothing to show, and a dead click reads as a bug.
+    const clickable = (count, onclick, title) => count > 0
+        ? `cursor: pointer;" onclick="${onclick}" title="${title}"`
+        : `opacity: 0.45;" title="No plots"`;
+
+    const sevCell = (count, label, color, onclick, title) => `
+        <div style="flex: 1; min-width: 120px; border-radius: 6px; padding: 0.3rem 0.4rem; margin: -0.3rem -0.4rem;
+                    transition: background 0.15s; ${clickable(count, onclick, title)}
+            onmouseover="this.style.background='rgba(255,255,255,0.05)'" onmouseout="this.style.background='transparent'">
             <div style="font-size: 1.5rem; font-weight: 700; color: var(--text-primary);">${String(count).padStart(2, '0')}
                 <span style="font-size: 0.75rem; font-weight: 500; color: var(--text-secondary);">Plots</span></div>
             <div style="font-size: 0.78rem; color: var(--text-secondary); display: flex; align-items: center; gap: 0.35rem;">
@@ -2138,25 +2179,45 @@ function renderHealthStressPanel(results, mode) {
         </div>`;
 
     const trendCell = (count, label, color, icon) => `
-        <div style="flex: 1; min-width: 120px;">
+        <div style="flex: 1; min-width: 120px; border-radius: 6px; padding: 0.3rem 0.4rem; margin: -0.3rem -0.4rem;
+                    transition: background 0.15s; ${clickable(count, `showHealthTrendDrillDown('${label}')`, `Show the ${count} ${label} plot(s)`)}
+            onmouseover="this.style.background='rgba(255,255,255,0.05)'" onmouseout="this.style.background='transparent'">
             <div style="font-size: 1.5rem; font-weight: 700; color: var(--text-primary);">${String(count).padStart(2, '0')}
                 <span style="font-size: 0.75rem; font-weight: 500; color: var(--text-secondary);">Plots</span></div>
             <div style="font-size: 0.78rem; color: ${color};">${icon} ${label}</div>
         </div>`;
 
-    el.innerHTML = `
+    // One Severity Breakdown block per Overall bucket, each counting the indicators at
+    // that bucket's own driving status (Critical / Sub-Optimal / Optimal).
+    const severityBlock = (b) => {
+        const color = getOverallHealthColor(b.status);
+        const dot = { 3: ['#7f1d1d', '#92400e', '#065f46'], 2: ['#c2410c', '#b45309', '#059669'], 1: ['#f97316', '#f59e0b', '#34d399'] };
+        const idx = OVERALL_HEALTH_CATEGORIES.indexOf(b.status);
+        const cell = (n, count) => sevCell(
+            count,
+            `${n}${n >= 3 ? '' : ''} indicator${n === 1 ? '' : 's'} ${b.driving}`,
+            dot[n][idx],
+            `showHealthSeverityDrillDown('${b.status}', ${n})`,
+            `Show the ${count} ${b.status} plot(s) with ${n} indicator(s) ${b.driving}`
+        );
+        return `
         <div style="border-bottom: 1px solid var(--border-color); padding-bottom: 0.9rem; margin-bottom: 0.9rem;">
             <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.6rem;">
-                <span style="font-weight: 700; color: #ef4444; font-size: 0.95rem;"><i class="fas fa-circle-exclamation"></i> High Stress Plots</span>
-                <span style="font-weight: 700; color: var(--text-primary);">${String(highCount).padStart(2, '0')} Plots</span>
+                <span style="font-weight: 700; color: ${color}; font-size: 0.95rem;">
+                    <i class="fas fa-circle-exclamation"></i> ${b.status} Plots</span>
+                <span style="font-weight: 700; color: var(--text-primary);">${String(b.total).padStart(2, '0')} Plots</span>
             </div>
-            <div style="font-size: 0.75rem; color: var(--text-secondary); font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 0.5rem;">Severity Breakdown</div>
+            <div style="font-size: 0.75rem; color: var(--text-secondary); font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 0.5rem;">
+                Severity Breakdown <span style="font-weight: 400; text-transform: none;">(indicators ${b.driving})</span>
+            </div>
             <div style="display: flex; gap: 1rem; flex-wrap: wrap;">
-                ${sevCell(sev.three, '3 indicators Critical', '#7f1d1d')}
-                ${sevCell(sev.two, '2 indicators Critical', '#c2410c')}
-                ${sevCell(sev.one, '1 indicator Critical', '#f97316')}
+                ${cell(3, b.three)}${cell(2, b.two)}${cell(1, b.one)}
             </div>
-        </div>
+        </div>`;
+    };
+
+    el.innerHTML = `
+        ${breakdowns.map(severityBlock).join('')}
 
         <div style="border-bottom: 1px solid var(--border-color); padding-bottom: 0.9rem; margin-bottom: 0.9rem;">
             <div style="font-size: 0.75rem; color: var(--text-secondary); font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 0.5rem;">
@@ -2171,7 +2232,10 @@ function renderHealthStressPanel(results, mode) {
 
         <div style="font-size: 0.85rem; color: var(--text-primary); line-height: 1.6;">
             ${driver.type
-                ? `<i class="fas fa-droplet" style="color:#06b6d4;"></i> <strong>${driver.label}</strong> is the driving indicator, affecting <strong>${String(driver.plots).padStart(2, '0')} plot(s)</strong> (${driver.pct}%)<div style="font-size: 0.72rem; color: var(--text-secondary); font-style: italic;">${driver.basis}</div>`
+                ? `<i class="fas fa-droplet" style="color:#06b6d4;"></i> <strong>${driver.label}</strong> is the driving indicator, affecting
+                   <strong style="cursor: pointer; text-decoration: underline dotted; text-underline-offset: 3px;"
+                       onclick="showHealthDrivingDrillDown('${driver.type}', '${driver.indicatorStatus}', '${driver.overallStatus}')"
+                       title="Show the ${driver.plots} ${driver.overallStatus} plot(s) with ${driver.label} ${driver.indicatorStatus}">${String(driver.plots).padStart(2, '0')} plot(s)</strong> (${driver.pct}%)<div style="font-size: 0.72rem; color: var(--text-secondary); font-style: italic;">${driver.basis}</div>`
                 : '<span style="color: var(--text-secondary);">No stressed plots — no driving indicator.</span>'}
         </div>
     `;
@@ -2181,6 +2245,7 @@ function renderHealthStressPanel(results, mode) {
  * Unified Drill-down (now filters base details table instead of separate layout)
  */
 function showHealthDrillDown(metric, status, plots) {
+    clearHealthTableNarrowing();
     activeHealthFilter = { type: metric, status: status };
 
     if (currentHealthResults) {
@@ -2196,6 +2261,80 @@ function showHealthDrillDown(metric, status, plots) {
     if (tableHeader) {
         tableHeader.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }
+}
+
+/**
+ * Any drill-down starts from a clean table. A leftover search box or status dropdown
+ * would silently intersect with the cell just clicked, so the row count shown would
+ * not match the number on the card.
+ */
+function clearHealthTableNarrowing() {
+    Object.keys(healthTableStatusFilters).forEach(k => { healthTableStatusFilters[k] = ''; });
+    const search = (typeof document !== 'undefined') ? document.getElementById('health-plot-search') : null;
+    if (search) search.value = '';
+}
+
+/**
+ * Drill-down from a Severity Breakdown cell: one Overall bucket, narrowed to plots
+ * with exactly N indicators at that bucket's driving status.
+ */
+function showHealthSeverityDrillDown(overallStatus, count) {
+    clearHealthTableNarrowing();
+    activeHealthFilter = { kind: 'severity', overallStatus: overallStatus, count: count };
+    revealHealthTable();
+}
+
+/** Drill-down from a Trend cell. */
+function showHealthTrendDrillDown(trend) {
+    clearHealthTableNarrowing();
+    activeHealthFilter = { kind: 'trend', trend: trend };
+    revealHealthTable();
+}
+
+/** Drill-down from the driving-indicator line. */
+function showHealthDrivingDrillDown(type, status, overallStatus) {
+    clearHealthTableNarrowing();
+    activeHealthFilter = { kind: 'indicatorStatus', type: type, status: status, overallStatus: overallStatus || '' };
+    revealHealthTable();
+}
+
+/** Re-render the table, open it if collapsed, and scroll to it. */
+function revealHealthTable() {
+    if (currentHealthResults) renderHealthSatelliteTable(currentHealthResults);
+    const wrapper = document.getElementById('base-health-table-wrapper');
+    if (wrapper && wrapper.classList.contains('hidden')) toggleHealthTableVisibility();
+    const tableHeader = document.getElementById('toggle-health-table-btn');
+    if (tableHeader) tableHeader.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+/** Does a row satisfy one of the panel drill-downs? */
+function matchesPanelFilter(res, filter, mode) {
+    if (!filter || !filter.kind) return true;
+    if (filter.kind === 'severity') return matchesSeverityCell(res, mode, filter.overallStatus, filter.count);
+    if (filter.kind === 'trend') return (res.healthTrend || '-') === filter.trend;
+    if (filter.kind === 'indicatorStatus') {
+        // The driving-indicator count is "indicator at status, among plots in one
+        // Overall bucket", so the drill-down must narrow on both to match the number.
+        if (filter.overallStatus && res.overallHealth !== filter.overallStatus) return false;
+        return getRowStatusForFilter(res, filter.type, mode) === filter.status;
+    }
+    return true;
+}
+
+/** Human description of a panel drill-down, for the filter banner. */
+function describePanelFilter(filter, mode) {
+    if (!filter || !filter.kind) return '';
+    if (filter.kind === 'severity') {
+        const driving = OVERALL_DRIVING_STATUS[filter.overallStatus] || '-';
+        const n = filter.count;
+        return `${filter.overallStatus} — ${n}${n >= 3 ? '+' : ''} indicator${n === 1 ? '' : 's'} ${driving}`;
+    }
+    if (filter.kind === 'trend') return `Trend: ${filter.trend}`;
+    if (filter.kind === 'indicatorStatus') {
+        const base = `${getHealthTypeLabel(filter.type, mode)}: ${filter.status}`;
+        return filter.overallStatus ? `${base} on ${filter.overallStatus} plots` : base;
+    }
+    return '';
 }
 
 function closeHealthDrillDown(id) {
@@ -2248,7 +2387,12 @@ function renderHealthSatelliteTable(results) {
         const includeHarvested = document.getElementById('health-include-harvested')?.checked || false;
         // Align drill-down rows with KPI counts (harvest toggle + pre-germination exclusion)
         filteredResults = getHealthKpiResults(filteredResults, includeHarvested, mode);
+    }
 
+    // Panel drill-downs (severity / trend / driving indicator) read overallHealth and
+    // healthTrend, which decorateOverallHealth stamps further down, so they are applied
+    // after it rather than here.
+    if (activeHealthFilter && !activeHealthFilter.kind) {
         const { type, status } = activeHealthFilter;
         const windowInput = document.getElementById(`health-${type}-window`);
         const windowDays = windowInput ? parseInt(windowInput.value, 10) : (type === 'germination' ? 30 : 15);
@@ -2306,6 +2450,10 @@ function renderHealthSatelliteTable(results) {
 
     // Status filters run here, after decorateOverallHealth has stamped overallHealth:
     // the Overall filter reads that field, so it must not run before it exists.
+    if (activeHealthFilter && activeHealthFilter.kind) {
+        displayResults = displayResults.filter(r => matchesPanelFilter(r, activeHealthFilter, mode));
+    }
+
     const statusFilterCount = countActiveStatusFilters(healthTableStatusFilters);
     const beforeStatus = displayResults.length;
     if (statusFilterCount > 0) {
@@ -2314,7 +2462,22 @@ function renderHealthSatelliteTable(results) {
     const statusHid = beforeStatus - displayResults.length;
 
     let filterBannerHtml = '';
-    if (activeHealthFilter) {
+    if (activeHealthFilter && activeHealthFilter.kind) {
+        filterBannerHtml = `
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 1rem; flex-wrap: wrap;
+                        margin-top: 1rem; padding: 0.6rem 0.9rem; border-radius: 8px;
+                        background: rgba(6, 182, 212, 0.08); border: 1px solid rgba(6, 182, 212, 0.35);">
+                <span style="font-size: 0.85rem; color: var(--text-primary);">
+                    <i class="fas fa-filter"></i> Showing <strong>${describePanelFilter(activeHealthFilter, mode)}</strong>
+                    — ${displayResults.length} plot${displayResults.length === 1 ? '' : 's'}
+                </span>
+                <button onclick="clearActiveHealthFilter()"
+                    style="padding: 0.25rem 0.6rem; font-size: 0.75rem; border-radius: 4px; background: transparent;
+                           border: 1px solid var(--border-color); color: var(--text-secondary); cursor: pointer;">
+                    Clear filter
+                </button>
+            </div>`;
+    } else if (activeHealthFilter) {
         const displayType = getHealthTypeLabel(activeHealthFilter.type, mode);
         const rawStatus = activeHealthFilter.status;
         let displayStatusText;
@@ -3744,6 +3907,8 @@ if (typeof module !== 'undefined') {
         isV1OnlyPlot,
         matchesPlotSearch,
         matchesStatusFilters,
+        matchesPanelFilter,
+        describePanelFilter,
         filterResultsByStatus,
         getRowStatusForFilter,
         normalizeFilterStatus,
@@ -3760,6 +3925,9 @@ if (typeof module !== 'undefined') {
         getCriticalIndicators,
         getSubOptimalIndicators,
         getSeverityBreakdown,
+        getAllSeverityBreakdowns,
+        matchesSeverityCell,
+        OVERALL_DRIVING_STATUS,
         getDrivingIndicator,
         summarizeHealthTrend,
         mapAppStressStatus,

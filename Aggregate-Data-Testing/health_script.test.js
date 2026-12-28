@@ -6,7 +6,7 @@ const { selectYieldPredictionParameters, extractGrowthStageData } = require('../
 // Ratchets forward to tests.length after every task — represents "tests that existed
 // before the CURRENT task's changes", not a fixed historical constant. If this is not
 // bumped, "new" count keeps counting tests added in past sessions as if they were new.
-const baselineCount = 77;
+const baselineCount = 79;
 
 const tests = [
     {
@@ -3094,6 +3094,114 @@ const tests = [
                 ['Normal', 'Moderate Stress', 'High Stress']);
             assert.deepStrictEqual(healthScript.getHealthCategories('germination', 'cropMetricsV2'),
                 ['Good', 'Moderate', 'Need Attention']);
+        }
+    },
+    {
+        name: 'Severity breakdown covers all three Overall buckets',
+        fn: () => {
+            const V = 'cropMetricsV2';
+            const mk = (n, v, nu, w) => ({
+                plotName: 'P' + n, isHarvested: 'No', isPreGermination: 'No', isPreGerminationV2: 'No',
+                inGerminationWindow: 'No', planetV2Date: '-', sentinelV2Date: '2026-12-27T00:00:00Z',
+                sentinelVigor: v, sentinelNutrition: nu, sentinelWaterStatus: w,
+                planetGermination: '-', planetGermDate: '-', sentinelGermination: '-', plGermination: '-'
+            });
+            const rows = [
+                mk(1, 'critical', 'critical', 'critical'),
+                mk(2, 'critical', 'critical', 'optimal'),
+                mk(3, 'critical', 'optimal', 'optimal'),
+                mk(4, 'subOptimal', 'subOptimal', 'optimal'),
+                mk(5, 'subOptimal', 'optimal', 'optimal'),
+                mk(6, 'optimal', 'optimal', 'optimal'),
+                mk(7, 'optimal', 'optimal', 'optimal')
+            ];
+            healthScript.decorateOverallHealth(rows, V, false, null);
+
+            // Each bucket counts indicators at ITS OWN driving status
+            assert.deepStrictEqual(healthScript.OVERALL_DRIVING_STATUS, {
+                'High Stress': 'Critical', 'Moderate Stress': 'Sub-Optimal', 'Normal': 'Optimal'
+            });
+
+            const all = healthScript.getAllSeverityBreakdowns(rows, V);
+            assert.deepStrictEqual(all.map(b => b.status), ['Normal', 'Moderate Stress', 'High Stress'],
+                'All three buckets, in display order');
+
+            const by = (st) => all.find(b => b.status === st);
+            assert.deepStrictEqual(
+                { t: by('High Stress').total, three: by('High Stress').three, two: by('High Stress').two, one: by('High Stress').one },
+                { t: 3, three: 1, two: 1, one: 1 });
+            assert.deepStrictEqual(
+                { t: by('Moderate Stress').total, three: by('Moderate Stress').three, two: by('Moderate Stress').two, one: by('Moderate Stress').one },
+                { t: 2, three: 0, two: 1, one: 1 });
+            assert.deepStrictEqual(
+                { t: by('Normal').total, three: by('Normal').three, two: by('Normal').two, one: by('Normal').one },
+                { t: 2, three: 2, two: 0, one: 0 }, 'Normal plots have all three indicators Optimal');
+
+            // Backwards compatible: no bucket argument still means High Stress
+            assert.strictEqual(healthScript.getSeverityBreakdown(rows, V).status, 'High Stress');
+            assert.deepStrictEqual(healthScript.getSeverityBreakdown(null, V, 'Normal').total, 0);
+        }
+    },
+    {
+        name: 'Every panel number equals the rows its drill-down opens',
+        fn: () => {
+            const V = 'cropMetricsV2';
+            const mk = (n, v, nu, w) => ({
+                plotName: 'P' + n, isHarvested: 'No', isPreGermination: 'No', isPreGerminationV2: 'No',
+                inGerminationWindow: 'No', planetV2Date: '-', sentinelV2Date: '2026-12-27T00:00:00Z',
+                sentinelVigor: v, sentinelNutrition: nu, sentinelWaterStatus: w,
+                planetGermination: '-', planetGermDate: '-', sentinelGermination: '-', plGermination: '-'
+            });
+            const rows = [
+                mk(1, 'critical', 'critical', 'critical'), mk(2, 'critical', 'critical', 'optimal'),
+                mk(3, 'critical', 'optimal', 'optimal'), mk(4, 'subOptimal', 'subOptimal', 'optimal'),
+                mk(5, 'subOptimal', 'optimal', 'optimal'), mk(6, 'optimal', 'optimal', 'optimal')
+            ];
+            healthScript.decorateOverallHealth(rows, V, false, null);
+
+            // A cell's count and the table it opens must never disagree
+            healthScript.getAllSeverityBreakdowns(rows, V).forEach(b => {
+                [[3, b.three], [2, b.two], [1, b.one]].forEach(([n, count]) => {
+                    const opened = rows.filter(r =>
+                        healthScript.matchesPanelFilter(r, { kind: 'severity', overallStatus: b.status, count: n }, V));
+                    assert.strictEqual(opened.length, count,
+                        `${b.status} / ${n} indicator(s) ${b.driving}: panel says ${count}, drill-down opens ${opened.length}`);
+                });
+            });
+
+            // The driving-indicator count is "indicator at status WITHIN one bucket",
+            // so the drill-down has to narrow on both or it overshoots
+            const dr = healthScript.getDrivingIndicator(rows, V);
+            const opened = rows.filter(r => healthScript.matchesPanelFilter(r,
+                { kind: 'indicatorStatus', type: dr.type, status: dr.indicatorStatus, overallStatus: dr.overallStatus }, V));
+            assert.strictEqual(opened.length, dr.plots);
+            assert.strictEqual(dr.overallStatus, 'High Stress');
+            assert.strictEqual(dr.indicatorStatus, 'Critical');
+
+            // Trend cells
+            const trendRows = [{ healthTrend: 'Improving' }, { healthTrend: 'Improving' },
+                               { healthTrend: 'Deteriorating' }, { healthTrend: 'Stable' }, { healthTrend: '-' }];
+            const t = healthScript.summarizeHealthTrend(trendRows);
+            [['Improving', t.improving], ['Deteriorating', t.deteriorating], ['Stable', t.stable]].forEach(([lbl, c]) => {
+                const o = trendRows.filter(r => healthScript.matchesPanelFilter(r, { kind: 'trend', trend: lbl }, V));
+                assert.strictEqual(o.length, c, `Trend ${lbl}: panel ${c}, drill-down ${o.length}`);
+            });
+
+            // No panel filter set -> nothing is narrowed
+            assert.strictEqual(healthScript.matchesPanelFilter(rows[0], null, V), true);
+            assert.strictEqual(healthScript.matchesPanelFilter(rows[0], { type: 'greenness', status: 'Critical' }, V), true,
+                'A legacy card filter has no kind and is handled elsewhere');
+
+            // Banner text
+            const d = healthScript.describePanelFilter;
+            assert.strictEqual(d({ kind: 'severity', overallStatus: 'High Stress', count: 2 }, V),
+                'High Stress — 2 indicators Critical');
+            assert.strictEqual(d({ kind: 'severity', overallStatus: 'Normal', count: 1 }, V),
+                'Normal — 1 indicator Optimal');
+            assert.strictEqual(d({ kind: 'trend', trend: 'Improving' }, V), 'Trend: Improving');
+            assert.strictEqual(d({ kind: 'indicatorStatus', type: 'greenness', status: 'Critical', overallStatus: 'High Stress' }, V),
+                'Crop Vigor: Critical on High Stress plots');
+            assert.strictEqual(d(null, V), '');
         }
     },
 ];
