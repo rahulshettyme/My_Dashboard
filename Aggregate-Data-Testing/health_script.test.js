@@ -2841,33 +2841,47 @@ const tests = [
         }
     },
     {
-        name: 'Overall spans the largest contributor window and has none of its own',
+        name: 'Overall window is the largest INDICATOR window; germination is excluded',
         fn: () => {
             const f = healthScript.effectiveWindowDays;
-            const IND = 15;
+            const g = healthScript.getOverallWindowDays;
+
             // Non-overall cards always use their own window, untouched
-            assert.strictEqual(f('greenness', { overallSource: 'Germination' }, IND), IND);
+            assert.strictEqual(f('greenness', { overallSource: 'Germination' }, 15), 15);
             assert.strictEqual(f('germination', {}, 30), 30);
             assert.strictEqual(f('water', null, 7), 7);
 
-            // Overall ignores the passed window entirely: it is derived, the same for
-            // every plot, and never depends on which source produced the verdict.
-            // With no DOM inputs the defaults are vigor/nutrition/water 15, germination 30.
-            const derived = healthScript.getOverallWindowDays();
-            assert.strictEqual(derived, 30, 'max(15, 15, 15, 30)');
-            ['Indicators', 'Germination', 'Pre-Germination', healthScript.OVERALL_SOURCE_GERM_FALLBACK]
-                .forEach(src => assert.strictEqual(f('overall', { overallSource: src }, IND), derived,
-                    `Overall window is source-independent (${src})`));
-            assert.strictEqual(f('overall', null, IND), derived);
+            // Germination and health are never combined for a plot, so germination's
+            // longer window says nothing about the health aggregation period.
+            assert.strictEqual(g({ greenness: 15, nitrogen: 15, water: 15, germination: 30 }), 15,
+                'Germination 30 must NOT stretch the Overall window');
+            assert.strictEqual(g({ greenness: 15, nitrogen: 15, water: 15, germination: 90 }), 15,
+                'however long germination is configured');
+            assert.strictEqual(g({ greenness: 45, nitrogen: 15, water: 15, germination: 30 }), 45,
+                'but the largest INDICATOR window does set it');
+            assert.strictEqual(g({ greenness: 10, nitrogen: 10, water: 10, germination: 10 }), 10);
 
-            // The max tracks whichever contributor is configured longest
-            assert.strictEqual(healthScript.getOverallWindowDays(
-                { greenness: 15, nitrogen: 15, water: 15, germination: 30 }), 30);
-            assert.strictEqual(healthScript.getOverallWindowDays(
-                { greenness: 45, nitrogen: 15, water: 15, germination: 30 }), 45,
-                'A long indicator window wins over germination');
-            assert.strictEqual(healthScript.getOverallWindowDays(
-                { greenness: 10, nitrogen: 10, water: 10, germination: 10 }), 10);
+            // Overall ignores the passed window and is source-independent
+            const derived = g();
+            assert.strictEqual(derived, 15, 'defaults: max(15, 15, 15)');
+            ['Indicators', 'Germination', 'Pre-Germination', healthScript.OVERALL_SOURCE_GERM_FALLBACK]
+                .forEach(src => assert.strictEqual(f('overall', { overallSource: src }, 99), derived,
+                    `Overall window is source-independent (${src})`));
+            assert.strictEqual(f('overall', null, 99), derived);
+
+            // WHY the Overall card applies no window filter of its own: a rule-3
+            // germination-sourced verdict is legitimately older than the indicator
+            // window, so re-checking it here would exclude a plot that must aggregate.
+            const ago = (n) => {
+                const d = new Date();
+                d.setHours(0, 0, 0, 0);
+                d.setDate(d.getDate() - n);
+                return d.toISOString();
+            };
+            assert.strictEqual(healthScript.isWithinAnalysisWindow(ago(25), derived), false,
+                'A 25-day-old germination verdict fails the 15-day indicator window...');
+            assert.strictEqual(healthScript.isWithinAnalysisWindow(ago(25), 30), true,
+                '...but is inside its own 30-day germination window, which is what governs it');
         }
     },
     {

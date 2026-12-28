@@ -181,13 +181,16 @@ function buildHealthWindowDaysMap() {
 }
 
 /**
- * Overall has no window of its own: it spans the LARGEST configured contributor
- * window, because each contributor is already filtered by its own window before the
- * roll-up. Anything inside its own window is therefore inside this one too.
+ * The Overall card's displayed analysis window: the LARGEST of the three INDICATOR
+ * windows. Germination is deliberately excluded — germination and health are never
+ * combined for a plot, so germination's longer window (e.g. 30 days) says nothing
+ * about the health aggregation period and must not stretch the displayed window.
+ * A germination-sourced plot is governed by the germination window instead, applied
+ * per contributor inside resolveOverallHealthForPlot.
  */
 function getOverallWindowDays(windowDaysMap) {
     const m = windowDaysMap || buildHealthWindowDaysMap();
-    return Math.max(m.greenness, m.nitrogen, m.water, m.germination);
+    return Math.max(m.greenness, m.nitrogen, m.water);
 }
 
 /**
@@ -1787,10 +1790,6 @@ function handleHealthApplyFilter(type) {
  */
 function effectiveWindowDays(type, res, windowDays) {
     if (type !== 'overall') return windowDays;
-    // Overall has no window of its own. Its contributors were each filtered by their
-    // own window in resolveOverallHealthForPlot, so overallDate is already in date;
-    // spanning the largest window keeps this check a safety net rather than a second,
-    // stricter filter that would wrongly exclude a long-window contributor.
     return getOverallWindowDays();
 }
 
@@ -1807,7 +1806,7 @@ function renderHealthCategoryKPI(type, results) {
         if (windowInput) {
             windowInput.value = windowDays;
             windowInput.readOnly = true;
-            windowInput.title = 'Derived: the largest configured indicator window. Each indicator is filtered by its own window before the roll-up.';
+            windowInput.title = 'Derived: the largest configured indicator window (germination excluded). Each contributor is filtered by its own window before the roll-up, so this card applies no further filter.';
         }
     }
 
@@ -1860,12 +1859,14 @@ function renderHealthCategoryKPI(type, results) {
         }
 
         const isHarvested = res.isHarvested === 'Yes';
-        // The Overall card mixes two sources with two different tenant-config windows:
-        // an indicator-derived verdict belongs to the indicator window (e.g. 15 days),
-        // a germination-derived one to the germination window (e.g. 30 days). Judging a
-        // germination verdict against the shorter window would wrongly exclude a plot
-        // that is still inside its configured germination period.
-        const isWithinWindow = isWithinAnalysisWindow(date, effectiveWindowDays(type, res, windowDays));
+        // The Overall card never applies a window of its own. Each contributor was
+        // already filtered by its own window inside resolveOverallHealthForPlot, so a
+        // value that survived to here is in date by definition. Re-checking overallDate
+        // against the indicator window would wrongly exclude a germination-sourced plot,
+        // which is governed by the longer germination window.
+        const isWithinWindow = (type === 'overall')
+            ? true
+            : isWithinAnalysisWindow(date, effectiveWindowDays(type, res, windowDays));
 
         let bucket = status;
         // Excluded: plots which are not harvested but outside the analysis window
