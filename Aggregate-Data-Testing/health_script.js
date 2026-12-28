@@ -597,6 +597,30 @@ function hasLegacyDeviations(record) {
  * The app card is only consulted when the comparison feed was actually loaded —
  * otherwise every plot would look cardless and the filter would hide the whole table.
  */
+/**
+ * Base-table plot search. Matches the plot name or the CA ID, case-insensitively.
+ *
+ * A plain query is treated as ONE phrase, so "Zoom A 2" finds that plot rather than
+ * every row containing "a" or "2". Use commas (or newlines) to OR several terms, which
+ * is what a pasted list of plot names or CA IDs looks like.
+ */
+function matchesPlotSearch(res, query) {
+    if (!query || !String(query).trim()) return true;
+    if (!res) return false;
+    const raw = String(query).toLowerCase();
+    const terms = (raw.indexOf(',') !== -1 || raw.indexOf('\n') !== -1)
+        ? raw.split(/[,\n]+/).map(t => t.trim()).filter(Boolean)
+        : [raw.trim()];
+    if (terms.length === 0) return true;
+    const haystack = `${res.plotName || ''} ${res.caId || ''}`.toLowerCase();
+    return terms.some(t => haystack.indexOf(t) !== -1);
+}
+
+function filterResultsByPlotSearch(results, query) {
+    if (!Array.isArray(results)) return [];
+    return results.filter(r => matchesPlotSearch(r, query));
+}
+
 function isV1OnlyPlot(res, appLoaded) {
     if (!res) return false;
     if (res.metricsShape === 'v2') return false;
@@ -2203,6 +2227,11 @@ function renderHealthSatelliteTable(results) {
     // Hide plots the V2 revamp has not reached ("No card" rows). On by default: they
     // carry no V2 verdict to validate. Only applied in V2 mode, where the distinction
     // exists at all.
+    const searchQuery = document.getElementById('health-plot-search')?.value || '';
+    const beforeSearch = displayResults.length;
+    displayResults = filterResultsByPlotSearch(displayResults, searchQuery);
+    const searchHid = beforeSearch - displayResults.length;
+
     const hideV1Only = document.getElementById('health-hide-v1-plots')?.checked ?? true;
     let hiddenV1Count = 0;
     if (mode === HEALTH_MODE_V2 && hideV1Only) {
@@ -2261,6 +2290,15 @@ function renderHealthSatelliteTable(results) {
     }
 
     // Say what was hidden, so an empty-looking table is never a mystery
+    const searchNoticeHtml = (searchQuery && searchQuery.trim()) ? `
+        <div style="margin-top: 0.75rem; padding: 0.5rem 0.75rem; border-radius: 6px; font-size: 0.8rem;
+                    background: rgba(6, 182, 212, 0.08); border: 1px solid rgba(6, 182, 212, 0.3);
+                    color: var(--text-primary);">
+            <i class="fas fa-magnifying-glass"></i> Search <strong>"${searchQuery.trim()}"</strong>:
+            showing ${displayResults.length} of ${beforeSearch} plot${beforeSearch === 1 ? '' : 's'}
+            ${searchHid > 0 ? `(${searchHid} filtered out)` : ''}
+        </div>` : '';
+
     const hiddenNoticeHtml = hiddenV1Count > 0 ? `
         <div style="margin-top: 0.75rem; padding: 0.5rem 0.75rem; border-radius: 6px; font-size: 0.8rem;
                     background: rgba(148, 163, 184, 0.08); border: 1px solid rgba(148, 163, 184, 0.25);
@@ -2270,19 +2308,22 @@ function renderHealthSatelliteTable(results) {
         </div>` : '';
 
     if (displayResults.length === 0) {
-        container.innerHTML = filterBannerHtml + hiddenNoticeHtml +
+        container.innerHTML = filterBannerHtml + searchNoticeHtml + hiddenNoticeHtml +
             '<p style="text-align: center; padding: 2rem; color: var(--text-secondary);">No plots matching the active filter.</p>';
         return;
     }
 
-    const th = (label) => `<th style="padding: 1rem; border-bottom: 2px solid #06b6d4;">${label}</th>`;
+    // Headers stay put while the body scrolls, so a 100-row table never loses its
+    // column names. The background must be OPAQUE: the old translucent cyan let rows
+    // show through once the header started overlapping them.
+    const th = (label) => `<th class="health-th" style="padding: 1rem;">${label}</th>`;
 
-    let html = filterBannerHtml + hiddenNoticeHtml + `
+    let html = filterBannerHtml + searchNoticeHtml + hiddenNoticeHtml + `
         <div class="metrics-grid" style="grid-template-columns: 1fr; margin-top: 1rem;">
-            <div class="metric-card" style="padding: 0; overflow-x: auto;">
-                <table style="width: 100%; border-collapse: collapse; font-size: 0.85rem;">
+            <div class="metric-card health-table-scroll" style="padding: 0; overflow: auto; max-height: 72vh;">
+                <table style="width: 100%; border-collapse: separate; border-spacing: 0; font-size: 0.85rem;">
                     <thead>
-                        <tr style="background: rgba(6, 182, 212, 0.1); text-align: left;">
+                        <tr style="text-align: left;">
                             ${th('Plot Name')}
                             ${isV2 ? th('Overall Health') : ''}
                             ${isV2 ? th('Trend') : ''}
@@ -2529,7 +2570,7 @@ function renderHealthSatelliteTable(results) {
 
         html += `
             <tr style="border-bottom: 1px solid var(--border-color)">
-                <td style="padding: 0.75rem; color: var(--text-primary); font-weight: 500;">${res.plotName}</td>
+                <td class="health-plot-cell" style="padding: 0.75rem; color: var(--text-primary); font-weight: 500;">${res.plotName}</td>
                 ${overallCellHtml}
                 ${trendCellHtml}
                 ${affectedCellHtml}
@@ -3588,6 +3629,8 @@ if (typeof module !== 'undefined') {
         hasV2Verdicts,
         hasLegacyDeviations,
         isV1OnlyPlot,
+        matchesPlotSearch,
+        filterResultsByPlotSearch,
         mapAppTrend,
         buildHealthHistory,
         computeHealthTrend,

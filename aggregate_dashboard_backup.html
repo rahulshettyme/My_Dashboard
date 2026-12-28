@@ -774,7 +774,15 @@
                         style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem;">
                         <h3 style="margin: 0; font-size: 1.1rem; font-weight: 600; color: var(--text-primary);">Base
                             Plot Level Analysis - Detail Table</h3>
-                        <div style="display: flex; align-items: center; gap: 1.25rem;">
+                        <div style="display: flex; align-items: center; gap: 1.25rem; flex-wrap: wrap;">
+                            <div style="position: relative; display: flex; align-items: center;">
+                                <i class="fas fa-magnifying-glass"
+                                    style="position: absolute; left: 0.6rem; font-size: 0.75rem; color: var(--text-secondary); pointer-events: none;"></i>
+                                <input type="search" id="health-plot-search" placeholder="Search plot name or CA ID..."
+                                    title="Matches plot name or CA ID. Typed as-is it is one phrase; separate several by comma to show them all."
+                                    oninput="handleHealthBaseTableToggleChange()"
+                                    style="padding: 0.4rem 0.6rem 0.4rem 1.9rem; width: 260px; font-size: 0.82rem; border-radius: 6px; border: 1px solid var(--border-color); background: rgba(0,0,0,0.25); color: var(--text-primary);">
+                            </div>
                             <label class="toggle-container"
                                 title="Hides plots with no Crop Health V2 data (the &quot;No card&quot; rows). On by default."
                                 style="display: flex; align-items: center; gap: 0.5rem; cursor: pointer;">

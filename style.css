@@ -783,3 +783,38 @@ select:disabled {
     max-width: 55px;
     flex: 0 0 auto;
 }
+
+/* --- Health base table: frozen headers + frozen plot-name column ---------------
+   The table lives in its own scroll box (max-height) so `position: sticky` has a
+   scrolling ancestor to stick to. Header backgrounds must be opaque, otherwise the
+   rows scrolling underneath show through them. */
+.health-table-scroll { position: relative; }
+
+.health-table-scroll th.health-th {
+    position: sticky;
+    top: 0;
+    z-index: 3;
+    background: #1b3a44;                 /* opaque equivalent of the old cyan tint */
+    border-bottom: 2px solid #06b6d4;
+    white-space: nowrap;
+}
+
+/* Plot name stays readable while scrolling sideways through the indicator columns */
+.health-table-scroll td.health-plot-cell,
+.health-table-scroll th.health-th:first-child {
+    position: sticky;
+    left: 0;
+    background: var(--card-bg);
+    z-index: 2;
+}
+.health-table-scroll th.health-th:first-child {
+    z-index: 4;                          /* corner cell sits above both axes */
+    background: #1b3a44;
+}
+.health-table-scroll td.health-plot-cell::after {
+    content: '';
+    position: absolute;
+    top: 0; right: 0; bottom: 0;
+    width: 1px;
+    background: var(--border-color);
+}

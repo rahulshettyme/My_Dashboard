@@ -6,7 +6,7 @@ const { selectYieldPredictionParameters, extractGrowthStageData } = require('../
 // Ratchets forward to tests.length after every task — represents "tests that existed
 // before the CURRENT task's changes", not a fixed historical constant. If this is not
 // bumped, "new" count keeps counting tests added in past sessions as if they were new.
-const baselineCount = 74;
+const baselineCount = 75;
 
 const tests = [
     {
@@ -2970,6 +2970,57 @@ const tests = [
                 'With the feed off the decision rests on our own V2 data alone');
 
             assert.strictEqual(f(null, true), false, 'A missing row is not hidden');
+        }
+    },
+    {
+        name: 'Base-table plot search matches name or CA ID',
+        fn: () => {
+            const m = healthScript.matchesPlotSearch;
+            const row = { plotName: 'RS Dashboard Add A 1|CA-1', caId: '5993051' };
+
+            // Empty query shows everything
+            ['', '   ', null, undefined].forEach(q =>
+                assert.strictEqual(m(row, q), true, `empty query (${JSON.stringify(q)}) matches all`));
+
+            // Name, case-insensitive and partial
+            assert.strictEqual(m(row, 'zoom'), false);
+            assert.strictEqual(m(row, 'add a'), true);
+            assert.strictEqual(m(row, 'ADD A'), true);
+            assert.strictEqual(m(row, 'dashboard'), true);
+
+            // CA ID, whole or partial
+            assert.strictEqual(m(row, '5993051'), true);
+            assert.strictEqual(m(row, '59930'), true);
+            assert.strictEqual(m(row, '6008401'), false);
+
+            // A plain query is ONE phrase: spaces must not be OR'd, or single letters
+            // like the "A" in "Zoom A 2" would match every row
+            assert.strictEqual(m(row, 'Add A 1'), true);
+            assert.strictEqual(m({ plotName: 'RS Dashboard Zoom A 2|CA-1', caId: '1' }, 'Zoom A 2'), true);
+            assert.strictEqual(m(row, 'Zoom A 2'), false, 'The phrase must not match an unrelated plot');
+            assert.strictEqual(m(row, 'dashboard zzz'), false);
+
+            // Commas (or newlines) OR the terms, which is what a pasted list looks like
+            assert.strictEqual(m(row, 'zoom, add'), true);
+            assert.strictEqual(m(row, '6008401, 5993051'), true);
+            assert.strictEqual(m(row, 'zoom,foo'), false);
+            assert.strictEqual(m(row, '6008401\n5993051'), true);
+
+            assert.strictEqual(m(null, 'add'), false, 'A missing row never matches a real query');
+            assert.strictEqual(m({ plotName: null, caId: null }, 'add'), false);
+
+            // List filter
+            const rows = [row, { plotName: 'RS Dashboard Zoom A 2|CA-1', caId: '5994659' }];
+            assert.deepStrictEqual(
+                healthScript.filterResultsByPlotSearch(rows, 'zoom').map(r => r.caId), ['5994659']);
+            assert.strictEqual(healthScript.filterResultsByPlotSearch(rows, '').length, 2);
+            assert.deepStrictEqual(
+                healthScript.filterResultsByPlotSearch(rows, '5993051, 5994659').map(r => r.caId),
+                ['5993051', '5994659'], 'A pasted CA ID list shows exactly those plots');
+            assert.deepStrictEqual(
+                healthScript.filterResultsByPlotSearch(rows, 'Zoom A 2').map(r => r.caId), ['5994659'],
+                'and a multi-word name finds just that plot');
+            assert.deepStrictEqual(healthScript.filterResultsByPlotSearch(null, 'x'), []);
         }
     },
 ];
