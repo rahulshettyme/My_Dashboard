@@ -702,6 +702,133 @@ function mapAppTrend(val) {
 
 var HEALTH_SEVERITY_RANK = { 'Normal': 0, 'Moderate Stress': 1, 'High Stress': 2 };
 
+/* ---------------------------------------------------------------------------
+ * Trend, per "Crop health trend logic" (Pavan Reddy, 2026-12-29).
+ *
+ * Trend is NOT decided by the rolled-up Overall status. It compares the current
+ * capture with the previous one in three stages, each used only when the one before
+ * it is inconclusive:
+ *   1. Critical count change      (how many indicators are Critical)
+ *   2. Sub-Optimal count change
+ *   3. Area severity change       (the fine-grained tie-breaker, within a tolerance)
+ * ------------------------------------------------------------------------- */
+
+/** Severity change smaller than this counts as no change. */
+var HEALTH_TREND_TOLERANCE = 1;
+
+/**
+ * Where each indicator's area breakdown lives, and which slice is bad / middling / good.
+ *   severity = (bad + 0.5 x middling) / (bad + middling + good) x 100
+ * The AREA object is preferred over the percentage one, as the spec asks; the ratio is
+ * scale-invariant so both give the same number, but area is the source of record.
+ */
+var AREA_SEVERITY_SPEC = {
+    greenness: { area: 'cropVigorArea', pct: 'cropVigor',
+                 bad: 'lowVigor', mid: 'moderateVigor', good: 'normalVigor' },
+    nitrogen:  { area: 'cropNutritionArea', pct: 'cropNutrition',
+                 bad: 'severeDeficiency', mid: 'mildDeficiency', good: 'sufficientNutrition' },
+    water:     { area: 'cropWaterStatusArea', pct: 'cropWaterStatus',
+                 bad: 'severeWaterDeficit', mid: 'mildWaterDeficit', good: 'sufficientWater' }
+};
+
+function toFiniteNumber(v) {
+    if (v === undefined || v === null || v === '') return 0;
+    const n = Number(v);
+    return isFinite(n) ? n : 0;
+}
+
+/** Area severity (0-100) for one indicator, or null when the plot has no area data. */
+function computeAreaSeverity(cropMetricsObj, type) {
+    const spec = AREA_SEVERITY_SPEC[type];
+    if (!spec || !cropMetricsObj) return null;
+    const src = cropMetricsObj[spec.area] || cropMetricsObj[spec.pct];
+    if (!src || typeof src !== 'object') return null;
+    const bad = toFiniteNumber(src[spec.bad]);
+    const mid = toFiniteNumber(src[spec.mid]);
+    const good = toFiniteNumber(src[spec.good]);
+    const total = bad + mid + good;
+    if (!(total > 0)) return null;
+    return ((bad + 0.5 * mid) / total) * 100;
+}
+
+/**
+ * Germination severity: yetToConfirm / (germinated + yetToConfirm) x 100.
+ * Falls back to `100 - cropGerminationPerc`, which is the same quantity when the feed
+ * carries only the germinated percentage.
+ */
+function computeGerminationSeverity(record) {
+    const d = (record && record.data) ? record.data : record;
+    if (!d || typeof d !== 'object') return null;
+    const yet = d.yetToConfirm, germ = d.germinated;
+    if (yet !== undefined || germ !== undefined) {
+        const y = toFiniteNumber(yet), g = toFiniteNumber(germ);
+        if (y + g > 0) return (y / (y + g)) * 100;
+    }
+    const perc = d.cropGerminationPerc;
+    if (perc !== undefined && perc !== null && perc !== '' && isFinite(Number(perc))) {
+        return 100 - Number(perc);
+    }
+    return null;
+}
+
+/** The indicators in play for a capture: germination alone during the germination stage. */
+function trendIndicatorsFor(entry) {
+    return (entry && entry.germinationStage) ? ['germination'] : ['greenness', 'nitrogen', 'water'];
+}
+
+function hasTrendReading(entry, type) {
+    if (!entry) return false;
+    const st = entry.statusByType ? entry.statusByType[type] : undefined;
+    const sev = entry.severities ? entry.severities[type] : undefined;
+    return (st !== undefined && st !== null && st !== '-') || (sev !== undefined && sev !== null);
+}
+
+function countStatusAcross(entry, types, wanted) {
+    if (!entry || !entry.statusByType) return 0;
+    return types.filter(t => entry.statusByType[t] === wanted).length;
+}
+
+/**
+ * Trend for one plot, comparing its two most recent captures.
+ *
+ * Counts and severities are taken over the indicators that have a reading in BOTH
+ * captures. Counting an indicator present in only one would let a missing reading look
+ * like a recovery: an indicator that disappears drops out of the Critical count and the
+ * plot would report Improving on no evidence.
+ */
+function computeHealthTrend(history) {
+    if (!Array.isArray(history) || history.length < 2) return '-';
+    const cur = history[0], prev = history[1];
+    if (!cur || !prev) return '-';
+
+    const types = trendIndicatorsFor(cur);
+    const compared = types.filter(t => hasTrendReading(cur, t) && hasTrendReading(prev, t));
+    if (compared.length === 0) return '-';   // NOT AVAILABLE
+
+    const criticalChange = countStatusAcross(cur, compared, 'Critical')
+                         - countStatusAcross(prev, compared, 'Critical');
+    if (criticalChange > 0) return 'Deteriorating';
+    if (criticalChange < 0) return 'Improving';
+
+    const subOptimalChange = countStatusAcross(cur, compared, 'Sub-Optimal')
+                           - countStatusAcross(prev, compared, 'Sub-Optimal');
+    if (subOptimalChange > 0) return 'Deteriorating';
+    if (subOptimalChange < 0) return 'Improving';
+
+    // Last resort: the area severity of each indicator, averaged over those compared.
+    const withSeverity = compared.filter(t =>
+        cur.severities && prev.severities &&
+        cur.severities[t] !== null && cur.severities[t] !== undefined &&
+        prev.severities[t] !== null && prev.severities[t] !== undefined);
+    if (withSeverity.length > 0) {
+        const delta = withSeverity.reduce((sum, t) => sum + (cur.severities[t] - prev.severities[t]), 0)
+                    / withSeverity.length;
+        if (delta > HEALTH_TREND_TOLERANCE) return 'Deteriorating';
+        if (delta < -HEALTH_TREND_TOLERANCE) return 'Improving';
+    }
+    return 'Stable';
+}
+
 /**
  * Per-observation Overall history, newest first, from the V2 record set.
  * Records are grouped by capture DAY; within a day Crop Vigor / Crop Nutrition prefer
@@ -709,7 +836,22 @@ var HEALTH_SEVERITY_RANK = { 'Normal': 0, 'Moderate Stress': 1, 'High Stress': 2
  * CARRIED FORWARD from the most recent earlier day that had it — which is what the
  * app's `fallback: true` flag represents on its own card.
  */
-function buildHealthHistory(v2Records, harvestDateObj, limit) {
+function buildHealthHistory(v2Records, harvestDateObj, limit, opts) {
+    const germWindow = opts && opts.germWindow;
+    const germRecords = (opts && Array.isArray(opts.germRecords)) ? opts.germRecords : [];
+    const germEndDay = germWindow && germWindow.end ? utcDayKey(germWindow.end) : null;
+
+    // Latest germination record on or before a given day — the reading in force then.
+    const germinationAt = (dayKey) => {
+        let best = null;
+        germRecords.forEach(r => {
+            const k = utcDayKey(r && r.date);
+            if (!k || k > dayKey) return;
+            if (!best || k > utcDayKey(best.date)) best = r;
+        });
+        return best;
+    };
+
     const max = limit || 6;
     if (!Array.isArray(v2Records) || v2Records.length === 0) return [];
 
@@ -745,6 +887,7 @@ function buildHealthHistory(v2Records, harvestDateObj, limit) {
     });
 
     let carry = { vigor: '-', nutrition: '-', water: '-' };
+    let carrySev = { greenness: null, nitrogen: null, water: null };
     const history = [];
 
     days.forEach(day => {
@@ -771,43 +914,57 @@ function buildHealthHistory(v2Records, harvestDateObj, limit) {
         if (waterVal === '-') { waterVal = carry.water; if (waterVal !== '-') fallbacks.push('water'); }
         carry = { vigor: vigor, nutrition: nutrition, water: waterVal };
 
+        // Area severities, read from the same record the status came from and carried
+        // forward on the same rule, so status and severity never describe different days.
+        const metricsOf = (rec) => (rec && rec.metrics && rec.metrics.cropMetrics) ? rec.metrics.cropMetrics[0] : null;
+        const sevFrom = (type, primary, secondary) => {
+            let v = computeAreaSeverity(metricsOf(primary), type);
+            if (v === null && secondary) v = computeAreaSeverity(metricsOf(secondary), type);
+            return v;
+        };
+        let sevVigor = sevFrom('greenness', planet, sentinel);
+        let sevNutrition = sevFrom('nitrogen', planet, sentinel);
+        let sevWater = sevFrom('water', sentinel, null);
+        if (sevVigor === null) sevVigor = carrySev.greenness;
+        if (sevNutrition === null) sevNutrition = carrySev.nitrogen;
+        if (sevWater === null) sevWater = carrySev.water;
+        carrySev = { greenness: sevVigor, nitrogen: sevNutrition, water: sevWater };
+
+        // Germination stage: capture day on or before the window end. Only germination
+        // counts then; vigor / nutrition / water are ignored for the trend.
+        const inGermStage = !!(germEndDay && day <= germEndDay);
+        const germRec = inGermStage ? germinationAt(day) : null;
+        const germStatus = germRec ? germinationToMetricStatus(germRec.data && germRec.data.cropGermination) : '-';
+        const germSeverity = germRec ? computeGerminationSeverity(germRec) : null;
+
         const statuses = [vigor, nutrition, waterVal].map(formatCropMetricStatus);
+        const statusByType = {
+            greenness: formatCropMetricStatus(vigor),
+            nitrogen: formatCropMetricStatus(nutrition),
+            water: formatCropMetricStatus(waterVal),
+            germination: germStatus
+        };
         history.push({
             date: recs[recs.length - 1].capturedDateTime,
             day: day,
-            status: getOverallHealthStatus(statuses),
-            vigor: formatCropMetricStatus(vigor),
-            nutrition: formatCropMetricStatus(nutrition),
-            water: formatCropMetricStatus(waterVal),
+            status: getOverallHealthStatus(inGermStage ? [germStatus] : statuses),
+            vigor: statusByType.greenness,
+            nutrition: statusByType.nitrogen,
+            water: statusByType.water,
+            germination: germStatus,
+            germinationStage: inGermStage,
+            statusByType: statusByType,
+            severities: {
+                greenness: sevVigor, nitrogen: sevNutrition, water: sevWater,
+                germination: germSeverity
+            },
             criticalCount: statuses.filter(st => st === 'Critical').length,
+            subOptimalCount: statuses.filter(st => st === 'Sub-Optimal').length,
             fallbacks: fallbacks
         });
     });
 
     return history.reverse().slice(0, max);
-}
-
-/**
- * Improving / Deteriorating / Stable, from the two most recent observations.
- * Lower severity than the previous observation is an improvement.
- */
-/**
- * Trend = this observation compared with the previous one.
- * With no previous observation there is nothing to compare against, so the
- * current state alone decides: Normal reads as Improving, anything else as
- * Deteriorating. (This is what the app card does — it reports IMPROVING for a
- * first-and-only Normal capture.)
- * Only '-' when there is no current observation at all.
- */
-function computeHealthTrend(history) {
-    if (!Array.isArray(history) || history.length === 0) return '-';
-    const cur = HEALTH_SEVERITY_RANK[history[0].status];
-    if (cur === undefined) return '-';
-    const prev = history.length > 1 ? HEALTH_SEVERITY_RANK[history[1].status] : undefined;
-    if (prev === undefined) return cur === 0 ? 'Improving' : 'Deteriorating';
-    if (cur < prev) return 'Improving';
-    if (cur > prev) return 'Deteriorating';
-    return 'Stable';
 }
 
 function getHealthTrendColor(trend) {
@@ -955,6 +1112,21 @@ function getDrivingIndicator(results, mode) {
 }
 
 /** Improving / Deteriorating / Stable counts across plots. */
+/**
+ * Plots eligible for the panel's overall Trend: those that currently HAVE an Overall
+ * verdict.
+ *
+ * A trend is computed from `healthHistory`, which `buildHealthHistory` builds without
+ * applying any analysis window. So a plot whose last capture is 40 days old has no
+ * Overall verdict (its indicators fell out of their windows) yet still carries a trend
+ * from stale history. Counting those made the Trend totals exceed Plots Analyzed and
+ * reported movement for plots the dashboard is otherwise ignoring.
+ */
+function getTrendEligibleResults(results) {
+    if (!Array.isArray(results)) return [];
+    return results.filter(r => r && r.overallHealth && r.overallHealth !== '-');
+}
+
 function summarizeHealthTrend(results, overallStatus) {
     const out = { improving: 0, deteriorating: 0, stable: 0, unknown: 0 };
     if (!Array.isArray(results)) return out;
@@ -1481,6 +1653,7 @@ async function handleLoadHealthData() {
             // Handle Germination records
             let planetGerm = null, sentinelGerm = null, plGerm = null;
             let germWindow = null;
+            let germRecordsForTrend = [];
             if (shouldLoadGerm && gData && gData.records) {
                 const getCalendarDay = (dateStr) => {
                     if (!dateStr || dateStr === '-') return '';
@@ -1506,6 +1679,7 @@ async function handleLoadHealthData() {
                 // plot harvested before its window closed report inGerminationWindow 'Yes'
                 // with no verdict to judge, producing a silent '-'.
                 germWindow = resolveGerminationWindow(validGermRecords);
+                germRecordsForTrend = validGermRecords;
 
                 validGermRecords.sort((a, b) => {
                     const tA = new Date(a.date).getTime();
@@ -1581,7 +1755,8 @@ async function handleLoadHealthData() {
                 metricsShape: satResult?.metricsShape || 'none',
                 scoredObservations: satResult?.scoredObservations || 0,
                 appSummary: appSummary,
-                healthHistory: buildHealthHistory(satV2Records, harvestDateObj, 6),
+                healthHistory: buildHealthHistory(satV2Records, harvestDateObj, 6,
+                    { germWindow: germWindow, germRecords: germRecordsForTrend }),
                 isPreGerminationV2: satResult?.preGerminationV2 || '-',
                 // --- Satellite: latest Planet ---
                 planetDate: pd ? pd.date : '-',
@@ -2190,7 +2365,9 @@ function renderHealthStressPanel(results, mode) {
     if (!el) return;
 
     const breakdowns = getAllSeverityBreakdowns(results, mode);
-    const trend = summarizeHealthTrend(results);
+    const trendPool = getTrendEligibleResults(results);
+    const noVerdictCount = (Array.isArray(results) ? results.length : 0) - trendPool.length;
+    const trend = summarizeHealthTrend(trendPool);
     const driver = getDrivingIndicator(results, mode);
 
     // Every number opens the base table on exactly the rows it counts. A zero is not
@@ -2210,9 +2387,9 @@ function renderHealthStressPanel(results, mode) {
             </div>
         </div>`;
 
-    const trendCell = (count, label, color, icon, bucket) => `
+    const trendCell = (count, label, color, icon, bucket, requireVerdict) => `
         <div style="flex: 1; min-width: 120px; border-radius: 6px; padding: 0.3rem 0.4rem; margin: -0.3rem -0.4rem;
-                    transition: background 0.15s; ${clickable(count, `showHealthTrendDrillDown('${label}', '${bucket || ''}')`, `Show the ${count} ${bucket ? bucket + ' ' : ''}${label} plot(s)`)}
+                    transition: background 0.15s; ${clickable(count, `showHealthTrendDrillDown('${label}', '${bucket || ''}', ${requireVerdict ? 'true' : 'false'})`, `Show the ${count} ${bucket ? bucket + ' ' : ''}${label} plot(s)`)}
             onmouseover="this.style.background='rgba(255,255,255,0.05)'" onmouseout="this.style.background='transparent'">
             <div style="font-size: 1.5rem; font-weight: 700; color: var(--text-primary);">${String(count).padStart(2, '0')}
                 <span style="font-size: 0.75rem; font-weight: 500; color: var(--text-secondary);">Plots</span></div>
@@ -2261,7 +2438,7 @@ function renderHealthStressPanel(results, mode) {
             </div>
             <div style="font-size: 0.75rem; color: var(--text-secondary); font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 0.5rem;">
                 ${isNormal
-                    ? 'Trend <span style="font-weight: 400; text-transform: none;">(vs previous observation)</span>'
+                    ? 'Trend — Normal plots <span style="font-weight: 400; text-transform: none;">(vs previous observation)</span>'
                     : `Severity Breakdown <span style="font-weight: 400; text-transform: none;">(indicators ${b.driving})</span>`}
             </div>
             <div style="display: flex; gap: 1rem; flex-wrap: wrap;">${body}</div>
@@ -2274,12 +2451,17 @@ function renderHealthStressPanel(results, mode) {
 
         <div style="border-bottom: 1px solid var(--border-color); padding-bottom: 0.9rem; margin-bottom: 0.9rem;">
             <div style="font-size: 0.75rem; color: var(--text-secondary); font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 0.5rem;">
-                <i class="fas fa-arrow-trend-up"></i> Trend (vs previous observation)
+                <i class="fas fa-arrow-trend-up"></i> Trend — all plots <span style="font-weight: 400; text-transform: none;">(vs previous observation)</span>
             </div>
             <div style="display: flex; gap: 1rem; flex-wrap: wrap;">
-                ${trendCell(trend.improving, 'Improving', '#10b981', '↗')}
-                ${trendCell(trend.deteriorating, 'Deteriorating', '#ef4444', '↘')}
-                ${trendCell(trend.stable, 'Stable', 'var(--text-secondary)', '→')}
+                ${trendCell(trend.improving, 'Improving', '#10b981', '↗', '', true)}
+                ${trendCell(trend.deteriorating, 'Deteriorating', '#ef4444', '↘', '', true)}
+                ${trendCell(trend.stable, 'Stable', 'var(--text-secondary)', '→', '', true)}
+            </div>
+            <div style="margin-top: 0.5rem; font-size: 0.72rem; color: var(--text-secondary); font-style: italic;">
+                Covers the ${trendPool.length} plot${trendPool.length === 1 ? '' : 's'} with a current Overall verdict${noVerdictCount > 0
+                    ? `; ${noVerdictCount} with no verdict ${noVerdictCount === 1 ? 'is' : 'are'} not counted`
+                    : ''}.${trend.unknown > 0 ? ` ${trend.unknown} ${trend.unknown === 1 ? 'has' : 'have'} no trend yet.` : ''}
             </div>
         </div>
 
@@ -2338,9 +2520,13 @@ function showHealthSeverityDrillDown(overallStatus, count) {
 }
 
 /** Drill-down from a Trend cell. */
-function showHealthTrendDrillDown(trend, overallStatus) {
+function showHealthTrendDrillDown(trend, overallStatus, requireVerdict) {
     clearHealthTableNarrowing();
-    activeHealthFilter = { kind: 'trend', trend: trend, overallStatus: overallStatus || '' };
+    activeHealthFilter = {
+        kind: 'trend', trend: trend,
+        overallStatus: overallStatus || '',
+        requireVerdict: !!requireVerdict
+    };
     revealHealthTable();
 }
 
@@ -2373,6 +2559,9 @@ function matchesPanelFilter(res, filter, mode) {
     if (filter.kind === 'severity') return matchesSeverityCell(res, mode, filter.overallStatus, filter.count);
     if (filter.kind === 'trend') {
         if (filter.overallStatus && res.overallHealth !== filter.overallStatus) return false;
+        // The panel's overall Trend counts only plots with a current verdict, so its
+        // drill-down must exclude the same plots or it opens more rows than it promised.
+        if (filter.requireVerdict && (!res.overallHealth || res.overallHealth === '-')) return false;
         return (res.healthTrend || '-') === filter.trend;
     }
     if (filter.kind === 'coverage') {
@@ -3991,6 +4180,12 @@ if (typeof module !== 'undefined') {
         mapAppTrend,
         buildHealthHistory,
         computeHealthTrend,
+        computeAreaSeverity,
+        computeGerminationSeverity,
+        trendIndicatorsFor,
+        hasTrendReading,
+        AREA_SEVERITY_SPEC,
+        HEALTH_TREND_TOLERANCE,
         getHealthTrendColor,
         getHealthTrendIcon,
         getIndicatorsAtStatus,
@@ -4005,6 +4200,7 @@ if (typeof module !== 'undefined') {
         OVERALL_DRIVING_STATUS,
         getDrivingIndicator,
         summarizeHealthTrend,
+        getTrendEligibleResults,
         mapAppStressStatus,
         appMetricTypeFor,
         extractAppPlotSummary,

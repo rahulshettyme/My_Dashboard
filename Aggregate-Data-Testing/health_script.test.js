@@ -6,7 +6,7 @@ const { selectYieldPredictionParameters, extractGrowthStageData } = require('../
 // Ratchets forward to tests.length after every task — represents "tests that existed
 // before the CURRENT task's changes", not a fixed historical constant. If this is not
 // bumped, "new" count keeps counting tests added in past sessions as if they were new.
-const baselineCount = 81;
+const baselineCount = 85;
 
 const tests = [
     {
@@ -2476,11 +2476,11 @@ const tests = [
             assert.strictEqual(h[2].status, 'Normal');
 
             // Trend compares the two most recent observations
-            assert.strictEqual(healthScript.computeHealthTrend(h), 'Deteriorating', 'Moderate -> High');
-            assert.strictEqual(healthScript.computeHealthTrend([{ status: 'Normal' }, { status: 'High Stress' }]), 'Improving');
-            assert.strictEqual(healthScript.computeHealthTrend([{ status: 'Normal' }, { status: 'Normal' }]), 'Stable');
-            assert.strictEqual(healthScript.computeHealthTrend([{ status: 'Normal' }]), 'Improving',
-                'One observation -> judged on the current state alone');
+            // Trend is decided per indicator, not from the rolled-up status, so entries
+            // carrying only `status` have nothing to compare and are NOT AVAILABLE.
+            assert.strictEqual(healthScript.computeHealthTrend([{ status: 'Normal' }, { status: 'High Stress' }]), '-');
+            assert.strictEqual(healthScript.computeHealthTrend([{ status: 'Normal' }]), '-',
+                'One observation -> nothing to compare against');
             assert.strictEqual(healthScript.computeHealthTrend([]), '-');
 
             // CMK and metric-less records are skipped
@@ -2623,32 +2623,89 @@ const tests = [
             const hist = healthScript.buildHealthHistory(records, null, 6);
             assert.strictEqual(hist.length, 1, 'Unscored captures must not inflate the observation count');
             assert.strictEqual(hist[0].status, 'Normal');
-            assert.strictEqual(healthScript.computeHealthTrend(hist), 'Improving',
-                'First-and-only observation that is Normal reads as Improving (matches the app card)');
+            assert.strictEqual(healthScript.computeHealthTrend(hist), '-',
+                'One scored observation has no previous reading to compare against');
         }
     },
     {
-        name: 'computeHealthTrend with no previous observation falls back to the current state',
+        name: 'computeHealthTrend follows the spec precedence: critical, then sub-optimal, then severity',
         fn: () => {
             const f = healthScript.computeHealthTrend;
-            const h = (s) => [{ status: s }];
-            assert.strictEqual(f(h('Normal')), 'Improving', 'No previous + Normal = Improving');
-            assert.strictEqual(f(h('Moderate Stress')), 'Deteriorating', 'No previous + not Normal = Deteriorating');
-            assert.strictEqual(f(h('High Stress')), 'Deteriorating');
-            // Nothing to report at all
+            // A capture: per-indicator statuses and area severities
+            const cap = (statuses, severities) => ({
+                statusByType: Object.assign({ greenness: '-', nitrogen: '-', water: '-', germination: '-' }, statuses),
+                severities: Object.assign({ greenness: null, nitrogen: null, water: null, germination: null }, severities)
+            });
+            const flat = { greenness: 10, nitrogen: 10, water: 10 };
+
+            // Stage 1 - Critical count change wins over everything else
+            assert.strictEqual(f([
+                cap({ greenness: 'Critical', nitrogen: 'Optimal', water: 'Optimal' }, flat),
+                cap({ greenness: 'Optimal', nitrogen: 'Optimal', water: 'Optimal' }, flat)
+            ]), 'Deteriorating', 'One more Critical than before');
+            assert.strictEqual(f([
+                cap({ greenness: 'Optimal', nitrogen: 'Optimal', water: 'Optimal' }, flat),
+                cap({ greenness: 'Critical', nitrogen: 'Optimal', water: 'Optimal' }, flat)
+            ]), 'Improving', 'One fewer Critical than before');
+            // Critical beats a contrary sub-optimal signal
+            assert.strictEqual(f([
+                cap({ greenness: 'Optimal', nitrogen: 'Sub-Optimal', water: 'Sub-Optimal' }, flat),
+                cap({ greenness: 'Critical', nitrogen: 'Optimal', water: 'Optimal' }, flat)
+            ]), 'Improving', 'Critical change is checked before sub-optimal change');
+
+            // Stage 2 - Sub-Optimal count change, when Critical count is unchanged
+            assert.strictEqual(f([
+                cap({ greenness: 'Sub-Optimal', nitrogen: 'Optimal', water: 'Optimal' }, flat),
+                cap({ greenness: 'Optimal', nitrogen: 'Optimal', water: 'Optimal' }, flat)
+            ]), 'Deteriorating');
+            assert.strictEqual(f([
+                cap({ greenness: 'Optimal', nitrogen: 'Optimal', water: 'Optimal' }, flat),
+                cap({ greenness: 'Sub-Optimal', nitrogen: 'Optimal', water: 'Optimal' }, flat)
+            ]), 'Improving');
+
+            // Stage 3 - area severity, only when both counts are unchanged
+            const same = { greenness: 'Optimal', nitrogen: 'Optimal', water: 'Optimal' };
+            assert.strictEqual(f([
+                cap(same, { greenness: 20, nitrogen: 20, water: 20 }),
+                cap(same, { greenness: 10, nitrogen: 10, water: 10 })
+            ]), 'Deteriorating', 'Mean severity rose by 10, well past the tolerance');
+            assert.strictEqual(f([
+                cap(same, { greenness: 10, nitrogen: 10, water: 10 }),
+                cap(same, { greenness: 20, nitrogen: 20, water: 20 })
+            ]), 'Improving');
+
+            // Tolerance of 1: a change at or inside it is Stable
+            assert.strictEqual(healthScript.HEALTH_TREND_TOLERANCE, 1);
+            assert.strictEqual(f([
+                cap(same, { greenness: 11, nitrogen: 10, water: 10 }),
+                cap(same, { greenness: 10, nitrogen: 10, water: 10 })
+            ]), 'Stable', 'Mean change of 0.33 is inside the tolerance');
+            assert.strictEqual(f([
+                cap(same, { greenness: 13, nitrogen: 10, water: 10 }),
+                cap(same, { greenness: 10, nitrogen: 10, water: 10 })
+            ]), 'Stable', 'Mean change of exactly 1.0 is not > tolerance, so still Stable');
+            assert.strictEqual(f([
+                cap(same, { greenness: 14, nitrogen: 10, water: 10 }),
+                cap(same, { greenness: 10, nitrogen: 10, water: 10 })
+            ]), 'Deteriorating', 'Mean change of 1.33 is past the tolerance');
+            assert.strictEqual(f([
+                cap(same, { greenness: 10, nitrogen: 10, water: 10 }),
+                cap(same, { greenness: 10, nitrogen: 10, water: 10 })
+            ]), 'Stable', 'No change at all');
+
+            // NOT AVAILABLE when no indicator has both readings
             assert.strictEqual(f([]), '-');
             assert.strictEqual(f(null), '-');
-            assert.strictEqual(f(h('-')), '-', 'An unknown current status yields no trend');
-            // An unknown PREVIOUS status is treated as no previous, not as a blank trend
-            assert.strictEqual(f([{ status: 'Normal' }, { status: '-' }]), 'Improving');
-            assert.strictEqual(f([{ status: 'High Stress' }, { status: '-' }]), 'Deteriorating');
-            // With a real previous observation the comparison wins over the fallback
-            assert.strictEqual(f([{ status: 'Normal' }, { status: 'Normal' }]), 'Stable',
-                'Normal after Normal is Stable, not Improving');
-            assert.strictEqual(f([{ status: 'High Stress' }, { status: 'High Stress' }]), 'Stable',
-                'High Stress after High Stress is Stable, not Deteriorating');
-            assert.strictEqual(f([{ status: 'Moderate Stress' }, { status: 'High Stress' }]), 'Improving');
-            assert.strictEqual(f([{ status: 'Moderate Stress' }, { status: 'Normal' }]), 'Deteriorating');
+            assert.strictEqual(f([cap(same, flat)]), '-', 'One capture only');
+            assert.strictEqual(f([cap(same, flat), cap({}, {})]), '-',
+                'Previous capture has no readings at all');
+
+            // An indicator present in only one capture is not compared: a reading that
+            // disappears must not look like a recovery
+            assert.strictEqual(f([
+                cap({ greenness: 'Optimal', nitrogen: 'Optimal', water: '-' }, { greenness: 10, nitrogen: 10 }),
+                cap({ greenness: 'Optimal', nitrogen: 'Optimal', water: 'Critical' }, { greenness: 10, nitrogen: 10, water: 90 })
+            ]), 'Stable', 'Water vanished; that is not an improvement');
         }
     },
     {
@@ -3294,6 +3351,169 @@ const tests = [
                 'Normal judged on fewer than 3 indicators');
             assert.strictEqual(healthScript.describePanelFilter({ kind: 'trend', trend: 'Stable', overallStatus: 'Normal' }, V),
                 'Normal — Trend: Stable');
+        }
+    },
+    {
+        name: 'The overall Trend counts only plots with a current verdict',
+        fn: () => {
+            const V = 'cropMetricsV2';
+            const ago = (n) => {
+                const d = new Date();
+                d.setHours(0, 0, 0, 0);
+                d.setDate(d.getDate() - n);
+                return d.toISOString();
+            };
+            const W = { greenness: 15, nitrogen: 15, water: 15, germination: 30 };
+            // Two captures with per-indicator readings, so a real trend is computed
+            const capt = (st, sev) => ({
+                statusByType: { greenness: st, nitrogen: 'Optimal', water: 'Optimal', germination: '-' },
+                severities: { greenness: sev, nitrogen: 10, water: 10, germination: null }
+            });
+            const hist = [capt('Optimal', 10), capt('Critical', 90)];
+            const mk = (n, days, v) => ({
+                plotName: 'P' + n, isHarvested: 'No', isPreGermination: 'No', isPreGerminationV2: 'No',
+                inGerminationWindow: 'No', planetV2Date: '-', sentinelV2Date: ago(days),
+                sentinelVigor: v, sentinelNutrition: v, sentinelWaterStatus: v,
+                planetGermination: '-', planetGermDate: '-', sentinelGermination: '-', plGermination: '-',
+                healthHistory: hist
+            });
+            // P3's last capture is 40 days old: its indicators fall outside their 15-day
+            // windows so it has no Overall verdict, yet buildHealthHistory applies no
+            // window, so it still carries a trend from stale history.
+            const rows = [mk(1, 5, 'optimal'), mk(2, 5, 'critical'), mk(3, 40, 'optimal')];
+            healthScript.decorateOverallHealth(rows, V, false, W);
+            assert.strictEqual(rows[2].overallHealth, '-', 'Out-of-window plot has no verdict');
+            assert.strictEqual(rows[2].healthTrend, 'Improving', 'but still carries a trend');
+
+            const pool = healthScript.getTrendEligibleResults(rows);
+            assert.deepStrictEqual(pool.map(r => r.plotName), ['P1', 'P2'],
+                'The verdict-less plot is excluded from the Trend pool');
+
+            // Totals must reconcile: Trend can never count more plots than have a verdict
+            const statusTotal = healthScript.getAllSeverityBreakdowns(rows, V)
+                .reduce((a, b) => a + b.total, 0);
+            const t = healthScript.summarizeHealthTrend(pool);
+            assert.strictEqual(t.improving + t.deteriorating + t.stable, statusTotal,
+                'Trend totals must not exceed Plots Analyzed');
+
+            // The drill-down must exclude the same plots, or it opens more rows than promised
+            const strict = rows.filter(r =>
+                healthScript.matchesPanelFilter(r, { kind: 'trend', trend: 'Improving', requireVerdict: true }, V));
+            assert.strictEqual(strict.length, t.improving);
+            assert.deepStrictEqual(strict.map(r => r.plotName), ['P1', 'P2']);
+            const loose = rows.filter(r =>
+                healthScript.matchesPanelFilter(r, { kind: 'trend', trend: 'Improving' }, V));
+            assert.strictEqual(loose.length, 3, 'Without requireVerdict the filter overshoots');
+
+            assert.deepStrictEqual(healthScript.getTrendEligibleResults(null), []);
+            assert.deepStrictEqual(healthScript.getTrendEligibleResults([null, { overallHealth: '-' }]), []);
+        }
+    },
+    {
+        name: 'Area severity matches the spec formula on the real QA2 payload',
+        fn: () => {
+            const f = healthScript.computeAreaSeverity;
+            // Vigor = (low + 0.5 x moderate) / (low + moderate + normal) x 100
+            const vigor = { cropVigorArea: { lowVigor: 0, moderateVigor: 0.05, normalVigor: 0.389 } };
+            assert.ok(Math.abs(f(vigor, 'greenness') - ((0 + 0.5 * 0.05) / (0 + 0.05 + 0.389) * 100)) < 1e-9);
+            assert.ok(Math.abs(f(vigor, 'greenness') - 5.6948) < 0.001);
+
+            // Nutrition = (severe + 0.5 x mild) / (severe + mild + sufficient) x 100
+            const nut = { cropNutritionArea: { severeDeficiency: 0.1, mildDeficiency: 0.2, sufficientNutrition: 0.7 } };
+            assert.ok(Math.abs(f(nut, 'nitrogen') - 20) < 1e-9, '(0.1 + 0.1) / 1.0 = 20%');
+
+            // Water = (severe + 0.5 x mild) / (severe + mild + sufficient) x 100
+            const wat = { cropWaterStatusArea: { severeWaterDeficit: 0, mildWaterDeficit: 0.022, sufficientWater: 0.416 } };
+            assert.ok(Math.abs(f(wat, 'water') - 2.5114) < 0.001);
+
+            // The AREA object is preferred, but the percentage object is a valid fallback
+            // and gives the same answer, the formula being a ratio
+            const pctOnly = { cropVigor: { lowVigor: 0, moderateVigor: 11.43, normalVigor: 88.57 } };
+            assert.ok(Math.abs(f(pctOnly, 'greenness') - 5.715) < 0.001);
+            const both = { cropVigorArea: { lowVigor: 1, moderateVigor: 0, normalVigor: 0 },
+                           cropVigor: { lowVigor: 0, moderateVigor: 0, normalVigor: 100 } };
+            assert.strictEqual(f(both, 'greenness'), 100, 'Area wins when both are present');
+
+            // No data at all
+            assert.strictEqual(f(null, 'greenness'), null);
+            assert.strictEqual(f({}, 'water'), null);
+            assert.strictEqual(f({ cropVigorArea: { lowVigor: 0, moderateVigor: 0, normalVigor: 0 } }, 'greenness'), null,
+                'A zero total is no reading, not a severity of 0');
+            assert.strictEqual(f(vigor, 'notAnIndicator'), null);
+
+            // Germination = yetToConfirm / (germinated + yetToConfirm) x 100
+            const g = healthScript.computeGerminationSeverity;
+            assert.strictEqual(g({ data: { germinated: 75, yetToConfirm: 25 } }), 25);
+            assert.strictEqual(g({ data: { germinated: 0, yetToConfirm: 10 } }), 100);
+            // Falls back to the germinated percentage, which is the same quantity
+            assert.strictEqual(g({ data: { cropGerminationPerc: 88 } }), 12);
+            assert.strictEqual(g({ data: {} }), null);
+            assert.strictEqual(g(null), null);
+        }
+    },
+    {
+        name: 'Severity decides the trend when the statuses never change',
+        fn: () => {
+            // The case the counts alone cannot see: the plot reads Normal on both days,
+            // so Critical and Sub-Optimal counts are identical, but the affected AREA
+            // shrank. Verified against the real QA2 payload for caId 6008401.
+            const hist = healthScript.buildHealthHistory(satelliteFixture.records, null, 6);
+            assert.ok(hist.length >= 2, 'The fixture carries at least two scored days');
+            assert.strictEqual(hist[0].status, 'Normal');
+            assert.strictEqual(hist[1].status, 'Normal', 'Same rolled-up status on both days');
+            assert.strictEqual(hist[0].criticalCount, hist[1].criticalCount, 'and the same Critical count');
+            assert.strictEqual(hist[0].subOptimalCount, hist[1].subOptimalCount, 'and the same Sub-Optimal count');
+
+            // Only the area severity distinguishes them
+            assert.ok(hist[0].severities.greenness < hist[1].severities.greenness,
+                'Vigor severity fell between the two captures');
+            assert.strictEqual(healthScript.computeHealthTrend(hist), 'Improving',
+                'Status-rank logic would have said Stable here');
+        }
+    },
+    {
+        name: 'During the germination stage only Germination feeds the trend',
+        fn: () => {
+            const mkSat = (d, v) => ({
+                capturedDateTime: d, provider: 'sentinel2', isPreGermination: false,
+                metrics: { statistics: {}, errorCodes: {}, cropMetrics: [{
+                    overallCropVigor: v, overallCropNutrition: v, overallCropWaterStatus: v,
+                    cropVigorArea: { lowVigor: v === 'critical' ? 1 : 0, moderateVigor: 0, normalVigor: v === 'critical' ? 0 : 1 }
+                }] }
+            });
+            const germ = (d, verdict, perc) => ({ provider: 'planet', date: d,
+                data: { cropGermination: verdict, cropGerminationPerc: perc } });
+
+            const sat = [mkSat('2026-12-01T00:00:00Z', 'critical'), mkSat('2026-12-06T00:00:00Z', 'critical')];
+            const opts = {
+                germWindow: { start: '2026-11-01T00:00:00Z', end: '2026-12-31T00:00:00Z' },
+                germRecords: [germ('2026-11-30T00:00:00Z', 'Need Attention', 40),
+                              germ('2026-12-05T00:00:00Z', 'Good', 95)]
+            };
+            const hist = healthScript.buildHealthHistory(sat, null, 6, opts);
+            assert.strictEqual(hist.length, 2);
+            assert.strictEqual(hist[0].germinationStage, true, 'Both captures are inside the window');
+            assert.strictEqual(hist[1].germinationStage, true);
+
+            // The rolled-up status uses germination alone, ignoring the critical indicators
+            assert.strictEqual(hist[0].status, 'Normal', 'Latest germination is Good');
+            assert.strictEqual(hist[1].status, 'High Stress', 'Earlier germination was Need Attention');
+            assert.deepStrictEqual(healthScript.trendIndicatorsFor(hist[0]), ['germination']);
+
+            // Trend follows germination: Critical -> Optimal is an improvement, even
+            // though vigor/nutrition/water are Critical throughout
+            assert.strictEqual(healthScript.computeHealthTrend(hist), 'Improving');
+
+            // Outside the window the three indicators are used and germination ignored
+            const after = healthScript.buildHealthHistory(sat, null, 6,
+                { germWindow: { start: '2026-10-01T00:00:00Z', end: '2026-10-31T00:00:00Z' }, germRecords: opts.germRecords });
+            assert.strictEqual(after[0].germinationStage, false);
+            assert.deepStrictEqual(healthScript.trendIndicatorsFor(after[0]), ['greenness', 'nitrogen', 'water']);
+            assert.strictEqual(after[0].status, 'High Stress', 'Back to the satellite indicators');
+
+            // No germination data at all: never in the germination stage
+            const none = healthScript.buildHealthHistory(sat, null, 6);
+            assert.strictEqual(none[0].germinationStage, false);
         }
     },
 ];
