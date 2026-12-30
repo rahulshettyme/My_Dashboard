@@ -500,7 +500,7 @@ function resolveOverallHealthForPlot(res, mode, germinationLoaded, windowDaysMap
     // verdict it should not have. Checked before the germination window because
     // pre-germination is the earlier phase.
     if (getPreGerminationForMode(res, mode) === 'Yes') {
-        return { status: '-', date: '-', source: 'Pre-Germination' };
+        return { status: '-', date: '-', source: 'Pre-Germination', contributors: [] };
     }
 
     if (germinationLoaded && res.inGerminationWindow === 'Yes') {
@@ -509,14 +509,22 @@ function resolveOverallHealthForPlot(res, mode, germinationLoaded, windowDaysMap
         return {
             status: gIn ? getOverallHealthStatus([germinationToMetricStatus(g.val)]) : '-',
             date: g.date,
-            source: 'Germination'
+            source: 'Germination',
+            // Germination is the 4th indicator, and inside the window it is the ONLY
+            // live one: the three health indicators are not used at all.
+            contributors: gIn ? ['germination'] : []
         };
     }
 
-    const parts = ['greenness', 'nitrogen', 'water']
+    const live = ['greenness', 'nitrogen', 'water']
         .map(t => ({ t, m: getHealthMetricForPlot(res, t, mode) }))
-        .filter(x => inOwnWindow(x.t, x.m.date))
-        .map(x => x.m);
+        .filter(x => inOwnWindow(x.t, x.m.date));
+    const parts = live.map(x => x.m);
+    // Contributors are the ones that actually carry a reading, which is what the
+    // Affected Indicators column and the severity breakdown count.
+    const liveTypes = live
+        .filter(x => x.m && x.m.status !== '-' && x.m.status !== HEALTH_NO_DATA_FILTER)
+        .map(x => x.t);
     const indicatorStatus = getOverallHealthStatus(parts.map(p => p.status));
 
     // Rules 3/4 — once the window has closed it is always health data WHEN AVAILABLE.
@@ -530,7 +538,7 @@ function resolveOverallHealthForPlot(res, mode, germinationLoaded, windowDaysMap
             ? getOverallHealthStatus([germinationToMetricStatus(g.val)])
             : '-';
         if (gStatus !== '-') {
-            return { status: gStatus, date: g.date, source: OVERALL_SOURCE_GERM_FALLBACK };
+            return { status: gStatus, date: g.date, source: OVERALL_SOURCE_GERM_FALLBACK, contributors: ['germination'] };
         }
     }
 
@@ -541,7 +549,8 @@ function resolveOverallHealthForPlot(res, mode, germinationLoaded, windowDaysMap
     return {
         status: indicatorStatus,
         date: latest,
-        source: 'Indicators'
+        source: 'Indicators',
+        contributors: liveTypes
     };
 }
 
@@ -1073,16 +1082,37 @@ function getHealthTrendIcon(trend) {
     return '·';
 }
 
-/** The indicator types currently at a given status for one plot. */
+/**
+ * The indicators that actually drove this plot's Overall verdict.
+ *
+ * Germination is the 4th indicator. Which indicators are live is decided ONCE, by
+ * `resolveOverallHealthForPlot`, and stamped as `overallContributors`; reading it back
+ * here is what stops the Affected Indicators column and the severity breakdown from
+ * crediting readings the roll-up ignored — an out-of-window reading, or any health
+ * reading at all while the germination window is open.
+ */
+function getOverallContributors(res, mode, windowDaysMap) {
+    if (!res || mode !== HEALTH_MODE_V2) return [];
+    if (Array.isArray(res.overallContributors)) return res.overallContributors;
+    // Not decorated yet: derive from the same function, so the two can never diverge.
+    const germLoaded = (res.inGerminationWindow && res.inGerminationWindow !== '-')
+        || getHealthMetricForPlot(res, 'germination', mode).status !== '-';
+    const o = resolveOverallHealthForPlot(res, mode, !!germLoaded, windowDaysMap);
+    return o.contributors || [];
+}
+
+/** The status one contributor carries, germination mapped onto the indicator scale. */
+function getContributorStatus(res, type, mode) {
+    const m = getHealthMetricForPlot(res, type, mode);
+    if (type === 'germination') return germinationToMetricStatus(m.val);
+    return m.status;
+}
+
+/** The contributing indicator types currently at a given status for one plot. */
 function getIndicatorsAtStatus(res, mode, wanted, windowDaysMap) {
     if (!res || mode !== HEALTH_MODE_V2) return [];
-    return ['greenness', 'nitrogen', 'water'].filter(t => {
-        const m = getHealthMetricForPlot(res, t, mode);
-        if (m.status !== wanted) return false;
-        // An out-of-window reading does not count towards Overall, so it must not be
-        // counted as an affected indicator either.
-        return indicatorWithinOwnWindow(res, t, m.date, windowDaysMap);
-    });
+    return getOverallContributors(res, mode, windowDaysMap)
+        .filter(t => getContributorStatus(res, t, mode) === wanted);
 }
 
 function getCriticalIndicators(res, mode, windowDaysMap) { return getIndicatorsAtStatus(res, mode, 'Critical', windowDaysMap); }
@@ -1140,16 +1170,18 @@ function getAllSeverityBreakdowns(results, mode, windowDaysMap) {
  */
 function getKnownIndicatorCount(res, mode, windowDaysMap) {
     if (!res || mode !== HEALTH_MODE_V2) return 0;
-    return ['greenness', 'nitrogen', 'water'].filter(t => {
-        const m = getHealthMetricForPlot(res, t, mode);
-        if (!m || m.status === '-' || m.status === HEALTH_NO_DATA_FILTER) return false;
-        return indicatorWithinOwnWindow(res, t, m.date, windowDaysMap);
-    }).length;
+    return getOverallContributors(res, mode, windowDaysMap).length;
 }
 
+/**
+ * Partial coverage means evidence is MISSING, so it applies only to a plot judged on
+ * the health indicators. A germination-driven plot is judged on germination alone by
+ * the phase rules, not for want of data, and flagging it here would read as a gap.
+ */
 function isPartialCoverage(res, mode, windowDaysMap) {
-    const n = getKnownIndicatorCount(res, mode, windowDaysMap);
-    return n > 0 && n < 3;
+    const types = getOverallContributors(res, mode, windowDaysMap);
+    if (types.indexOf('germination') !== -1) return false;
+    return types.length > 0 && types.length < 3;
 }
 
 /** Plots in one bucket judged on fewer than three indicators. */
@@ -1181,7 +1213,7 @@ function getDrivingIndicator(results, mode, windowDaysMap) {
     if (!Array.isArray(results) || mode !== HEALTH_MODE_V2) return none;
 
     const tally = (plots, picker) => {
-        const counts = { greenness: 0, nitrogen: 0, water: 0 };
+        const counts = { greenness: 0, nitrogen: 0, water: 0, germination: 0 };
         plots.forEach(res => picker(res).forEach(t => { counts[t]++; }));
         const best = Object.keys(counts).reduce((a, b) => counts[b] > counts[a] ? b : a, 'greenness');
         return counts[best] > 0 ? { type: best, plots: counts[best] } : null;
@@ -1376,6 +1408,7 @@ function decorateOverallHealth(results, mode, germinationLoaded, windowDaysMap) 
         res.overallHealth = o.status;
         res.overallDate = o.date;
         res.overallSource = o.source;
+        res.overallContributors = o.contributors || [];
         res.healthTrend = (mode === HEALTH_MODE_V2) ? computeHealthTrend(res.healthHistory) : '-';
     });
     return results;
@@ -4408,6 +4441,8 @@ if (typeof module !== 'undefined') {
         getHealthTrendIcon,
         getIndicatorsAtStatus,
         indicatorWithinOwnWindow,
+        getOverallContributors,
+        getContributorStatus,
         getCriticalIndicators,
         getSubOptimalIndicators,
         getSeverityBreakdown,

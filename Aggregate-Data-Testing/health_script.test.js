@@ -6,7 +6,7 @@ const { selectYieldPredictionParameters, extractGrowthStageData } = require('../
 // Ratchets forward to tests.length after every task — represents "tests that existed
 // before the CURRENT task's changes", not a fixed historical constant. If this is not
 // bumped, "new" count keeps counting tests added in past sessions as if they were new.
-const baselineCount = 89;
+const baselineCount = 90;
 
 const tests = [
     {
@@ -3299,6 +3299,9 @@ const tests = [
             assert.strictEqual(healthScript.getKnownIndicatorCount(full, V), 3);
             assert.strictEqual(healthScript.isPartialCoverage(full, V), false);
             const empty = Object.assign({}, planetOnly, { planetVigor: '-', planetNutrition: '-' });
+            // Contributors are stamped by decorateOverallHealth, so a row whose values
+            // changed must be re-decorated before they are read back.
+            healthScript.decorateOverallHealth([empty], V, false, null);
             assert.strictEqual(healthScript.getKnownIndicatorCount(empty, V), 0);
             assert.strictEqual(healthScript.isPartialCoverage(empty, V), false,
                 'Nothing known is No Data, not partial coverage');
@@ -3575,6 +3578,7 @@ const tests = [
 
             // A harvested plot keeps its last reading whatever its age
             const harvested = Object.assign({}, row, { isHarvested: 'Yes' });
+            healthScript.decorateOverallHealth([harvested], V, false, W);
             assert.deepStrictEqual(healthScript.getCriticalIndicators(harvested, V, W),
                 ['greenness', 'nitrogen', 'water'], 'Harvested plots bypass the window');
 
@@ -3811,6 +3815,92 @@ const tests = [
             assert.strictEqual(healthScript.getStatusFilterLabel('greenness', V), 'Crop Vigor');
             assert.strictEqual(healthScript.getStatusFilterOptionLabel('germWindow', V, 'Open'), 'Window open');
             assert.strictEqual(healthScript.getStatusFilterOptionLabel('germWindow', V, 'No Window'), 'No window');
+        }
+    },
+    {
+        name: 'Germination is the 4th indicator and the only one while its window is open',
+        fn: () => {
+            const V = 'cropMetricsV2';
+            const W = { greenness: 15, nitrogen: 15, water: 15, germination: 30 };
+            const ago = (n) => { const d = new Date(); d.setHours(0,0,0,0); d.setDate(d.getDate() - n); return d.toISOString(); };
+            const mk = (n, o) => Object.assign({
+                plotName: 'P' + n, isHarvested: 'No', isPreGermination: 'No', isPreGerminationV2: 'No',
+                inGerminationWindow: 'No', planetV2Date: '-', sentinelV2Date: ago(1),
+                sentinelVigor: 'optimal', sentinelNutrition: 'optimal', sentinelWaterStatus: 'optimal',
+                planetGermination: '-', planetGermDate: '-', sentinelGermination: '-', plGermination: '-'
+            }, o || {});
+
+            // Reproduces caId 6006502: window open 26-12 -> 05-01, germination
+            // needsAttention, and health readings present that must NOT be counted.
+            const inWindow = mk(1, {
+                inGerminationWindow: 'Yes',
+                sentinelVigor: 'critical', sentinelNutrition: 'subOptimal', sentinelWaterStatus: 'subOptimal',
+                planetGermination: 'needsAttention', planetGermDate: ago(1), plGermination: 'needsAttention'
+            });
+            healthScript.decorateOverallHealth([inWindow], V, true, W);
+            assert.strictEqual(inWindow.overallHealth, 'High Stress');
+            assert.strictEqual(inWindow.overallSource, 'Germination');
+            assert.deepStrictEqual(inWindow.overallContributors, ['germination'],
+                'Inside the window germination is the only live indicator');
+            assert.deepStrictEqual(healthScript.getCriticalIndicators(inWindow, V, W), ['germination'],
+                'The Affected Indicators chips must name germination, not the health readings');
+            assert.deepStrictEqual(healthScript.getSubOptimalIndicators(inWindow, V, W), [],
+                'Health readings are ignored entirely while the window is open');
+            assert.strictEqual(healthScript.getKnownIndicatorCount(inWindow, V, W), 1);
+            assert.strictEqual(healthScript.matchesSeverityCell(inWindow, V, 'High Stress', 1, W), true,
+                'A germination-driven plot falls in the 1-indicator cell');
+            assert.strictEqual(healthScript.isPartialCoverage(inWindow, V, W), false,
+                'Judged on germination by the rules, not for want of data');
+
+            // Rule 3: window closed, no health in window, germination still within 30 days
+            const carried = mk(2, {
+                inGerminationWindow: 'No', sentinelV2Date: ago(40),
+                sentinelVigor: 'critical', sentinelNutrition: 'critical', sentinelWaterStatus: 'critical',
+                planetGermination: 'needsAttention', planetGermDate: ago(10), plGermination: 'needsAttention'
+            });
+            healthScript.decorateOverallHealth([carried], V, true, W);
+            assert.deepStrictEqual(carried.overallContributors, ['germination'],
+                'The carried-forward germination verdict is the contributor');
+            assert.deepStrictEqual(healthScript.getCriticalIndicators(carried, V, W), ['germination']);
+
+            // Rule 4: health available, germination ignored even when worse
+            const health = mk(3, {
+                sentinelVigor: 'critical', sentinelNutrition: 'critical',
+                planetGermination: 'needsAttention', planetGermDate: ago(1), plGermination: 'needsAttention'
+            });
+            healthScript.decorateOverallHealth([health], V, true, W);
+            assert.deepStrictEqual(health.overallContributors, ['greenness', 'nitrogen', 'water']);
+            assert.deepStrictEqual(healthScript.getCriticalIndicators(health, V, W), ['greenness', 'nitrogen'],
+                'Germination is not an affected indicator once health is in play');
+
+            // Rule 1: pre-germination contributes nothing at all
+            const pre = mk(4, { isPreGerminationV2: 'Yes', sentinelVigor: 'critical' });
+            healthScript.decorateOverallHealth([pre], V, true, W);
+            assert.deepStrictEqual(pre.overallContributors, []);
+            assert.deepStrictEqual(healthScript.getCriticalIndicators(pre, V, W), []);
+            assert.strictEqual(healthScript.isPartialCoverage(pre, V, W), false);
+
+            // The severity cells must leave no gap against the bucket total
+            const rows = [inWindow, carried, health, mk(5, { sentinelVigor: 'subOptimal' })];
+            healthScript.decorateOverallHealth(rows, V, true, W);
+            healthScript.getAllSeverityBreakdowns(rows, V, W).forEach(b => {
+                assert.strictEqual(b.one + b.two + b.three, b.total,
+                    `${b.status}: cells ${b.one}/${b.two}/${b.three} must sum to ${b.total}`);
+                [[1, b.one], [2, b.two], [3, b.three]].forEach(([n, c]) => {
+                    const opened = rows.filter(r => healthScript.matchesSeverityCell(r, V, b.status, n, W)).length;
+                    assert.strictEqual(opened, c, `${b.status} / ${n}: cell ${c}, drill-down ${opened}`);
+                });
+            });
+
+            // Germination can be the driving indicator
+            const germDriven = [inWindow, carried];
+            healthScript.decorateOverallHealth(germDriven, V, true, W);
+            assert.strictEqual(healthScript.getDrivingIndicator(germDriven, V, W).type, 'germination');
+
+            // Contributors are a STAMP: a row whose values change must be re-decorated
+            const copy = Object.assign({}, health, { sentinelNutrition: '-' });
+            healthScript.decorateOverallHealth([copy], V, true, W);
+            assert.deepStrictEqual(copy.overallContributors, ['greenness', 'water']);
         }
     },
 ];
