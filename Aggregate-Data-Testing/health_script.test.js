@@ -6,7 +6,7 @@ const { selectYieldPredictionParameters, extractGrowthStageData } = require('../
 // Ratchets forward to tests.length after every task — represents "tests that existed
 // before the CURRENT task's changes", not a fixed historical constant. If this is not
 // bumped, "new" count keeps counting tests added in past sessions as if they were new.
-const baselineCount = 85;
+const baselineCount = 87;
 
 const tests = [
     {
@@ -3514,6 +3514,133 @@ const tests = [
             // No germination data at all: never in the germination stage
             const none = healthScript.buildHealthHistory(sat, null, 6);
             assert.strictEqual(none[0].germinationStage, false);
+        }
+    },
+    {
+        name: 'Out-of-window readings are not counted as affected indicators',
+        fn: () => {
+            const V = 'cropMetricsV2';
+            const ago = (n) => {
+                const d = new Date();
+                d.setHours(0, 0, 0, 0);
+                d.setDate(d.getDate() - n);
+                return d.toISOString();
+            };
+            // Reproduces RS NHP Cotton A 3|CA-1: Vigor and Nutrition Critical from
+            // yesterday, Crop Water Status Critical from 5 days ago while the water
+            // window is only 3 days. The stale water reading does not count towards
+            // Overall, so it must not count as an affected indicator either.
+            const row = {
+                plotName: 'RS NHP Cotton A 3|CA-1', isHarvested: 'No',
+                isPreGermination: 'No', isPreGerminationV2: 'No', inGerminationWindow: 'No',
+                planetV2Date: ago(1), planetVigor: 'critical', planetNutrition: 'critical',
+                sentinelV2Date: ago(5), sentinelVigor: '-', sentinelNutrition: '-',
+                sentinelWaterStatus: 'critical',
+                planetGermination: '-', planetGermDate: '-', sentinelGermination: '-', plGermination: '-'
+            };
+            const W = { greenness: 15, nitrogen: 15, water: 3, germination: 30 };
+
+            // Without a window map nothing is filtered, which is how the bug looked
+            assert.deepStrictEqual(healthScript.getCriticalIndicators(row, V),
+                ['greenness', 'nitrogen', 'water'], 'Unfiltered: all three');
+
+            // With the windows applied, the stale water reading drops out
+            assert.deepStrictEqual(healthScript.getCriticalIndicators(row, V, W), ['greenness', 'nitrogen']);
+            healthScript.decorateOverallHealth([row], V, false, W);
+            assert.strictEqual(row.overallHealth, 'High Stress',
+                'Overall is unchanged: vigor and nutrition are still Critical in window');
+
+            // The severity bucket follows: 2 indicators Critical, not 3
+            const bd = healthScript.getAllSeverityBreakdowns([row], V, W).find(b => b.status === 'High Stress');
+            assert.deepStrictEqual({ three: bd.three, two: bd.two, one: bd.one }, { three: 0, two: 1, one: 0 });
+            assert.strictEqual(healthScript.matchesSeverityCell(row, V, 'High Stress', 3, W), false);
+            assert.strictEqual(healthScript.matchesSeverityCell(row, V, 'High Stress', 2, W), true);
+
+            // The breakdown and the Overall roll-up must agree on which readings count:
+            // every indicator the breakdown names must be one Overall also used
+            const counted = healthScript.getCriticalIndicators(row, V, W);
+            counted.forEach(t => {
+                const m = healthScript.getHealthMetricForPlot(row, t, V);
+                assert.strictEqual(healthScript.indicatorWithinOwnWindow(row, t, m.date, W), true,
+                    `${t} is counted, so it must be inside its own window`);
+            });
+
+            // Coverage counts the same way
+            assert.strictEqual(healthScript.getKnownIndicatorCount(row, V, W), 2,
+                'The stale water reading is not a known indicator either');
+            assert.strictEqual(healthScript.isPartialCoverage(row, V, W), true);
+
+            // A harvested plot keeps its last reading whatever its age
+            const harvested = Object.assign({}, row, { isHarvested: 'Yes' });
+            assert.deepStrictEqual(healthScript.getCriticalIndicators(harvested, V, W),
+                ['greenness', 'nitrogen', 'water'], 'Harvested plots bypass the window');
+
+            // The driving indicator uses the filtered set too
+            const dr = healthScript.getDrivingIndicator([row], V, W);
+            assert.notStrictEqual(dr.type, 'water', 'A stale reading cannot be the driving indicator');
+        }
+    },
+    {
+        name: 'buildHealthTrendSummary is the one calculator behind every trend row',
+        fn: () => {
+            const V = 'cropMetricsV2';
+            const f = healthScript.buildHealthTrendSummary;
+            const mk = (n, ov, tr) => ({ plotName: 'P' + n, overallHealth: ov, healthTrend: tr });
+            const rows = [
+                mk(1, 'High Stress', 'Deteriorating'), mk(2, 'High Stress', 'Stable'), mk(3, 'High Stress', 'Improving'),
+                mk(4, 'Moderate Stress', 'Deteriorating'), mk(5, 'Moderate Stress', 'Stable'),
+                mk(6, 'Normal', 'Improving'), mk(7, 'Normal', 'Stable'), mk(8, 'Normal', 'Stable'),
+                mk(9, '-', 'Improving')     // no verdict
+            ];
+
+            // Per-bucket scoping
+            const high = f(rows, { overallStatus: 'High Stress' });
+            assert.deepStrictEqual({ i: high.improving, d: high.deteriorating, s: high.stable, t: high.total },
+                { i: 1, d: 1, s: 1, t: 3 });
+            const mod = f(rows, { overallStatus: 'Moderate Stress' });
+            assert.deepStrictEqual({ i: mod.improving, d: mod.deteriorating, s: mod.stable, t: mod.total },
+                { i: 0, d: 1, s: 1, t: 2 });
+            const norm = f(rows, { overallStatus: 'Normal' });
+            assert.deepStrictEqual({ i: norm.improving, d: norm.deteriorating, s: norm.stable, t: norm.total },
+                { i: 1, d: 0, s: 2, t: 3 });
+
+            // All-plots row drops the verdict-less plot and says so
+            const all = f(rows, { requireVerdict: true });
+            assert.strictEqual(all.total, 8);
+            assert.strictEqual(all.excluded, 1, 'P9 has no verdict');
+            assert.strictEqual(all.counted, 8);
+
+            // The four rows must reconcile: the buckets partition the all-plots row
+            assert.strictEqual(high.improving + mod.improving + norm.improving, all.improving);
+            assert.strictEqual(high.deteriorating + mod.deteriorating + norm.deteriorating, all.deteriorating);
+            assert.strictEqual(high.stable + mod.stable + norm.stable, all.stable);
+
+            // Every cell opens exactly the rows it counted
+            [['High Stress', high], ['Moderate Stress', mod], ['Normal', norm]].forEach(([st, sum]) => {
+                [['Improving', sum.improving], ['Deteriorating', sum.deteriorating], ['Stable', sum.stable]].forEach(([lbl, c]) => {
+                    const opened = rows.filter(r =>
+                        healthScript.matchesPanelFilter(r, { kind: 'trend', trend: lbl, overallStatus: st }, V));
+                    assert.strictEqual(opened.length, c, `${st} / ${lbl}`);
+                });
+            });
+            [['Improving', all.improving], ['Deteriorating', all.deteriorating], ['Stable', all.stable]].forEach(([lbl, c]) => {
+                const opened = rows.filter(r =>
+                    healthScript.matchesPanelFilter(r, { kind: 'trend', trend: lbl, requireVerdict: true }, V));
+                assert.strictEqual(opened.length, c, `all plots / ${lbl}`);
+            });
+
+            // Plots with no trend yet are reported, never silently folded into Stable
+            const noTrend = f([mk(1, 'Normal', '-'), mk(2, 'Normal', 'Stable')], { overallStatus: 'Normal' });
+            assert.strictEqual(noTrend.unknown, 1);
+            assert.strictEqual(noTrend.stable, 1);
+            assert.strictEqual(noTrend.counted, 1, 'counted excludes the unknown');
+            assert.strictEqual(noTrend.total, 2, 'total is every plot in scope');
+
+            // Degenerate inputs
+            const empty = f(null, {});
+            assert.deepStrictEqual({ i: empty.improving, t: empty.total, e: empty.excluded }, { i: 0, t: 0, e: 0 });
+            assert.strictEqual(f(rows).total, 9, 'No options: every plot, no verdict requirement');
+            assert.strictEqual(f(rows, { overallStatus: 'Nonexistent' }).total, 0);
         }
     },
 ];

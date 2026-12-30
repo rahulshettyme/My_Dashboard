@@ -465,6 +465,25 @@ function getHealthMetricForPlot(res, type, mode) {
  * germination alone; once the window closes it is judged on the three satellite
  * indicators. When germination data was not loaded, the three indicators are used.
  */
+/**
+ * Is one indicator's reading still inside ITS OWN configured analysis window?
+ *
+ * The single rule used by everything that judges an indicator: the Overall roll-up,
+ * the severity breakdown, the driving indicator and the Affected Indicators column.
+ * They must agree — an indicator that is too old to count towards Overall must not be
+ * reported as an affected indicator either, or the panel contradicts the verdict.
+ *
+ * A harvested plot keeps its last reading whatever its age, matching the card rule.
+ * With no window map nothing is filtered, which keeps the pure functions testable.
+ */
+function indicatorWithinOwnWindow(res, type, date, windowDaysMap) {
+    if (res && res.isHarvested === 'Yes') return true;
+    if (!windowDaysMap) return true;
+    const days = windowDaysMap[type];
+    if (!days) return true;
+    return isWithinAnalysisWindow(date, days);
+}
+
 function resolveOverallHealthForPlot(res, mode, germinationLoaded, windowDaysMap) {
     if (!res || mode !== HEALTH_MODE_V2) return { status: '-', date: '-', source: '-' };
 
@@ -473,12 +492,7 @@ function resolveOverallHealthForPlot(res, mode, germinationLoaded, windowDaysMap
     // then just the aggregate of whatever is still in date. A harvested plot keeps its
     // last values, matching the card-level rule.
     const harvested = res.isHarvested === 'Yes';
-    const inOwnWindow = (type, date) => {
-        if (!windowDaysMap || harvested) return true;
-        const days = windowDaysMap[type];
-        if (!days) return true;
-        return isWithinAnalysisWindow(date, days);
-    };
+    const inOwnWindow = (type, date) => indicatorWithinOwnWindow(res, type, date, windowDaysMap);
 
     // Rule 1 — during pre-germination nothing is considered, for the plot status as
     // well as for aggregation. The API can still score a pre-germination capture, so
@@ -982,13 +996,19 @@ function getHealthTrendIcon(trend) {
 }
 
 /** The indicator types currently at a given status for one plot. */
-function getIndicatorsAtStatus(res, mode, wanted) {
+function getIndicatorsAtStatus(res, mode, wanted, windowDaysMap) {
     if (!res || mode !== HEALTH_MODE_V2) return [];
-    return ['greenness', 'nitrogen', 'water'].filter(t => getHealthMetricForPlot(res, t, mode).status === wanted);
+    return ['greenness', 'nitrogen', 'water'].filter(t => {
+        const m = getHealthMetricForPlot(res, t, mode);
+        if (m.status !== wanted) return false;
+        // An out-of-window reading does not count towards Overall, so it must not be
+        // counted as an affected indicator either.
+        return indicatorWithinOwnWindow(res, t, m.date, windowDaysMap);
+    });
 }
 
-function getCriticalIndicators(res, mode) { return getIndicatorsAtStatus(res, mode, 'Critical'); }
-function getSubOptimalIndicators(res, mode) { return getIndicatorsAtStatus(res, mode, 'Sub-Optimal'); }
+function getCriticalIndicators(res, mode, windowDaysMap) { return getIndicatorsAtStatus(res, mode, 'Critical', windowDaysMap); }
+function getSubOptimalIndicators(res, mode, windowDaysMap) { return getIndicatorsAtStatus(res, mode, 'Sub-Optimal', windowDaysMap); }
 
 /**
  * The indicator status that puts a plot in each Overall bucket. A bucket's severity
@@ -1006,7 +1026,7 @@ var OVERALL_DRIVING_STATUS = {
  * Plots in one Overall bucket, grouped by how many indicators sit at that bucket's
  * driving status (1 / 2 / 3), mirroring the app's Severity Breakdown.
  */
-function getSeverityBreakdown(results, mode, overallStatus) {
+function getSeverityBreakdown(results, mode, overallStatus, windowDaysMap) {
     const bucket = overallStatus || 'High Stress';
     const wanted = OVERALL_DRIVING_STATUS[bucket];
     const out = { one: 0, two: 0, three: 0, total: 0, status: bucket, driving: wanted || '-' };
@@ -1014,7 +1034,7 @@ function getSeverityBreakdown(results, mode, overallStatus) {
     results.forEach(res => {
         if (res.overallHealth !== bucket) return;
         out.total++;
-        const n = getIndicatorsAtStatus(res, mode, wanted).length;
+        const n = getIndicatorsAtStatus(res, mode, wanted, windowDaysMap).length;
         if (n >= 3) out.three++;
         else if (n === 2) out.two++;
         else if (n === 1) out.one++;
@@ -1026,8 +1046,8 @@ function getSeverityBreakdown(results, mode, overallStatus) {
  * Every bucket's breakdown, most severe FIRST. The panel leads with what needs
  * attention; OVERALL_HEALTH_CATEGORIES keeps its own order for the pie legend.
  */
-function getAllSeverityBreakdowns(results, mode) {
-    return OVERALL_HEALTH_CATEGORIES.slice().reverse().map(st => getSeverityBreakdown(results, mode, st));
+function getAllSeverityBreakdowns(results, mode, windowDaysMap) {
+    return OVERALL_HEALTH_CATEGORIES.slice().reverse().map(st => getSeverityBreakdown(results, mode, st, windowDaysMap));
 }
 
 /**
@@ -1040,33 +1060,36 @@ function getAllSeverityBreakdowns(results, mode) {
  * one No Data. That verdict is weaker evidence than one drawn from all three, which is
  * why the panel reports it instead of leaving it to be discovered in the table.
  */
-function getKnownIndicatorCount(res, mode) {
+function getKnownIndicatorCount(res, mode, windowDaysMap) {
     if (!res || mode !== HEALTH_MODE_V2) return 0;
-    return ['greenness', 'nitrogen', 'water']
-        .filter(t => getRowStatusForFilter(res, t, mode) !== HEALTH_NO_DATA_FILTER).length;
+    return ['greenness', 'nitrogen', 'water'].filter(t => {
+        const m = getHealthMetricForPlot(res, t, mode);
+        if (!m || m.status === '-' || m.status === HEALTH_NO_DATA_FILTER) return false;
+        return indicatorWithinOwnWindow(res, t, m.date, windowDaysMap);
+    }).length;
 }
 
-function isPartialCoverage(res, mode) {
-    const n = getKnownIndicatorCount(res, mode);
+function isPartialCoverage(res, mode, windowDaysMap) {
+    const n = getKnownIndicatorCount(res, mode, windowDaysMap);
     return n > 0 && n < 3;
 }
 
 /** Plots in one bucket judged on fewer than three indicators. */
-function countPartialCoverage(results, mode, overallStatus) {
+function countPartialCoverage(results, mode, overallStatus, windowDaysMap) {
     if (!Array.isArray(results)) return 0;
     return results.filter(r =>
-        (!overallStatus || r.overallHealth === overallStatus) && isPartialCoverage(r, mode)).length;
+        (!overallStatus || r.overallHealth === overallStatus) && isPartialCoverage(r, mode, windowDaysMap)).length;
 }
 
 /**
  * Does one plot belong in a severity cell? Used by both the panel counts and the
  * drill-down, so a cell and the table it opens can never disagree.
  */
-function matchesSeverityCell(res, mode, overallStatus, count) {
+function matchesSeverityCell(res, mode, overallStatus, count, windowDaysMap) {
     if (!res || res.overallHealth !== overallStatus) return false;
     const wanted = OVERALL_DRIVING_STATUS[overallStatus];
     if (!wanted) return false;
-    const n = getIndicatorsAtStatus(res, mode, wanted).length;
+    const n = getIndicatorsAtStatus(res, mode, wanted, windowDaysMap).length;
     return count >= 3 ? n >= 3 : n === count;
 }
 
@@ -1075,7 +1098,7 @@ function matchesSeverityCell(res, mode, overallStatus, count) {
  * plots are counted first; if there are none, Sub-Optimal indicators on Moderate
  * Stress plots are used instead, so the card still says something useful.
  */
-function getDrivingIndicator(results, mode) {
+function getDrivingIndicator(results, mode, windowDaysMap) {
     const none = { type: null, label: '-', plots: 0, pct: 0, basis: '-' };
     if (!Array.isArray(results) || mode !== HEALTH_MODE_V2) return none;
 
@@ -1087,13 +1110,13 @@ function getDrivingIndicator(results, mode) {
     };
 
     const high = results.filter(r => r.overallHealth === 'High Stress');
-    let hit = tally(high, r => getCriticalIndicators(r, mode));
+    let hit = tally(high, r => getCriticalIndicators(r, mode, windowDaysMap));
     let basis = 'Critical indicators on High Stress plots';
     let pool = high;
 
     if (!hit) {
         const moderate = results.filter(r => r.overallHealth === 'Moderate Stress');
-        hit = tally(moderate, r => getSubOptimalIndicators(r, mode));
+        hit = tally(moderate, r => getSubOptimalIndicators(r, mode, windowDaysMap));
         basis = 'Sub-Optimal indicators on Moderate Stress plots';
         pool = moderate;
     }
@@ -1125,6 +1148,34 @@ function getDrivingIndicator(results, mode) {
 function getTrendEligibleResults(results) {
     if (!Array.isArray(results)) return [];
     return results.filter(r => r && r.overallHealth && r.overallHealth !== '-');
+}
+
+/**
+ * THE one place trend counts are derived, for any scope. Every trend row on the
+ * dashboard goes through it, so a bucket's row and the all-plots row can never be
+ * built on different populations.
+ *
+ *   options.overallStatus  limit to one Overall bucket ('High Stress', ...)
+ *   options.requireVerdict drop plots with no current Overall verdict
+ *
+ * Returns the counts plus `total` (plots in scope), `counted` (those with a known
+ * trend) and `excluded` (dropped by requireVerdict), so a caller can always explain
+ * its own numbers instead of leaving a gap between them and the plot count.
+ */
+function buildHealthTrendSummary(results, options) {
+    const opts = options || {};
+    const all = Array.isArray(results) ? results : [];
+    const pool = opts.requireVerdict ? getTrendEligibleResults(all) : all;
+    const scoped = opts.overallStatus
+        ? pool.filter(r => r && r.overallHealth === opts.overallStatus)
+        : pool;
+    const counts = summarizeHealthTrend(scoped);
+    counts.total = scoped.length;
+    counts.counted = counts.improving + counts.deteriorating + counts.stable;
+    counts.excluded = all.length - pool.length;
+    counts.overallStatus = opts.overallStatus || '';
+    counts.requireVerdict = !!opts.requireVerdict;
+    return counts;
 }
 
 function summarizeHealthTrend(results, overallStatus) {
@@ -2364,11 +2415,10 @@ function renderHealthStressPanel(results, mode) {
     const el = document.getElementById('health-stress-panel');
     if (!el) return;
 
-    const breakdowns = getAllSeverityBreakdowns(results, mode);
-    const trendPool = getTrendEligibleResults(results);
-    const noVerdictCount = (Array.isArray(results) ? results.length : 0) - trendPool.length;
-    const trend = summarizeHealthTrend(trendPool);
-    const driver = getDrivingIndicator(results, mode);
+    const windowDays = buildHealthWindowDaysMap();
+    const breakdowns = getAllSeverityBreakdowns(results, mode, windowDays);
+    const trend = buildHealthTrendSummary(results, { requireVerdict: true });
+    const driver = getDrivingIndicator(results, mode, windowDays);
 
     // Every number opens the base table on exactly the rows it counts. A zero is not
     // clickable: there is nothing to show, and a dead click reads as a bug.
@@ -2386,6 +2436,31 @@ function renderHealthStressPanel(results, mode) {
                 <span style="width: 9px; height: 9px; border-radius: 50%; background: ${color}; display: inline-block;"></span>${label}
             </div>
         </div>`;
+
+    // One trend row, used by every status block and by the all-plots section, so the
+    // four rows cannot drift apart in how they count or what they open.
+    const trendRow = (summary, opts) => {
+        const o = opts || {};
+        const cells = [
+            trendCell(summary.improving, 'Improving', '#10b981', '↗', summary.overallStatus, summary.requireVerdict),
+            trendCell(summary.deteriorating, 'Deteriorating', '#ef4444', '↘', summary.overallStatus, summary.requireVerdict),
+            trendCell(summary.stable, 'Stable', 'var(--text-secondary)', '→', summary.overallStatus, summary.requireVerdict)
+        ].join('');
+        const notes = [];
+        if (summary.requireVerdict) {
+            notes.push(`Covers the ${summary.total} plot${summary.total === 1 ? '' : 's'} with a current Overall verdict`
+                + (summary.excluded > 0 ? `; ${summary.excluded} with no verdict ${summary.excluded === 1 ? 'is' : 'are'} not counted` : ''));
+        }
+        if (summary.unknown > 0) {
+            notes.push(`${summary.unknown} ${summary.unknown === 1 ? 'has' : 'have'} no trend yet`);
+        }
+        return `
+            <div style="font-size: 0.75rem; color: var(--text-secondary); font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; margin: ${o.inset ? '0.75rem 0 0.4rem' : '0 0 0.5rem'};">
+                ${o.icon || ''} ${o.title} <span style="font-weight: 400; text-transform: none;">(vs previous observation)</span>
+            </div>
+            <div style="display: flex; gap: 1rem; flex-wrap: wrap;">${cells}</div>
+            ${notes.length ? `<div style="margin-top: 0.5rem; font-size: 0.72rem; color: var(--text-secondary); font-style: italic;">${notes.join('. ')}.</div>` : ''}`;
+    };
 
     const trendCell = (count, label, color, icon, bucket, requireVerdict) => `
         <div style="flex: 1; min-width: 120px; border-radius: 6px; padding: 0.3rem 0.4rem; margin: -0.3rem -0.4rem;
@@ -2406,11 +2481,9 @@ function renderHealthStressPanel(results, mode) {
         // A Normal plot has nothing wrong to break down by severity — every indicator
         // it has is Optimal — so that block shows how those plots are MOVING instead.
         const isNormal = b.status === 'Normal';
-        const t = isNormal ? summarizeHealthTrend(results, b.status) : null;
+        const bucketTrend = buildHealthTrendSummary(results, { overallStatus: b.status });
         const body = isNormal
-            ? `${trendCell(t.improving, 'Improving', '#10b981', '↗', b.status)}
-               ${trendCell(t.deteriorating, 'Deteriorating', '#ef4444', '↘', b.status)}
-               ${trendCell(t.stable, 'Stable', 'var(--text-secondary)', '→', b.status)}`
+            ? ''
             : [3, 2, 1].map(n => sevCell(
                     n === 3 ? b.three : (n === 2 ? b.two : b.one),
                     `${n} indicator${n === 1 ? '' : 's'} ${b.driving}`,
@@ -2420,7 +2493,7 @@ function renderHealthStressPanel(results, mode) {
                 )).join('');
 
         // Why a bucket can hold a plot judged on fewer than three indicators.
-        const partial = countPartialCoverage(results, mode, b.status);
+        const partial = countPartialCoverage(results, mode, b.status, windowDays);
         const partialNote = partial > 0 ? `
             <div style="margin-top: 0.6rem; font-size: 0.72rem; color: var(--text-secondary); font-style: italic;">
                 <span style="cursor: pointer; text-decoration: underline dotted; text-underline-offset: 3px;"
@@ -2436,12 +2509,12 @@ function renderHealthStressPanel(results, mode) {
                     <i class="fas fa-${isNormal ? 'circle-check' : 'circle-exclamation'}"></i> ${b.status} Plots</span>
                 <span style="font-weight: 700; color: var(--text-primary);">${String(b.total).padStart(2, '0')} Plots</span>
             </div>
-            <div style="font-size: 0.75rem; color: var(--text-secondary); font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 0.5rem;">
-                ${isNormal
-                    ? 'Trend — Normal plots <span style="font-weight: 400; text-transform: none;">(vs previous observation)</span>'
-                    : `Severity Breakdown <span style="font-weight: 400; text-transform: none;">(indicators ${b.driving})</span>`}
-            </div>
-            <div style="display: flex; gap: 1rem; flex-wrap: wrap;">${body}</div>
+            ${isNormal ? '' : `
+                <div style="font-size: 0.75rem; color: var(--text-secondary); font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 0.5rem;">
+                    Severity Breakdown <span style="font-weight: 400; text-transform: none;">(indicators ${b.driving})</span>
+                </div>
+                <div style="display: flex; gap: 1rem; flex-wrap: wrap;">${body}</div>`}
+            ${trendRow(bucketTrend, { title: `Trend — ${b.status} plots`, inset: !isNormal })}
             ${partialNote}
         </div>`;
     };
@@ -2450,19 +2523,7 @@ function renderHealthStressPanel(results, mode) {
         ${breakdowns.map(severityBlock).join('')}
 
         <div style="border-bottom: 1px solid var(--border-color); padding-bottom: 0.9rem; margin-bottom: 0.9rem;">
-            <div style="font-size: 0.75rem; color: var(--text-secondary); font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 0.5rem;">
-                <i class="fas fa-arrow-trend-up"></i> Trend — all plots <span style="font-weight: 400; text-transform: none;">(vs previous observation)</span>
-            </div>
-            <div style="display: flex; gap: 1rem; flex-wrap: wrap;">
-                ${trendCell(trend.improving, 'Improving', '#10b981', '↗', '', true)}
-                ${trendCell(trend.deteriorating, 'Deteriorating', '#ef4444', '↘', '', true)}
-                ${trendCell(trend.stable, 'Stable', 'var(--text-secondary)', '→', '', true)}
-            </div>
-            <div style="margin-top: 0.5rem; font-size: 0.72rem; color: var(--text-secondary); font-style: italic;">
-                Covers the ${trendPool.length} plot${trendPool.length === 1 ? '' : 's'} with a current Overall verdict${noVerdictCount > 0
-                    ? `; ${noVerdictCount} with no verdict ${noVerdictCount === 1 ? 'is' : 'are'} not counted`
-                    : ''}.${trend.unknown > 0 ? ` ${trend.unknown} ${trend.unknown === 1 ? 'has' : 'have'} no trend yet.` : ''}
-            </div>
+            ${trendRow(trend, { title: 'Trend — all plots', icon: '<i class="fas fa-arrow-trend-up"></i>' })}
         </div>
 
         <div style="font-size: 0.85rem; color: var(--text-primary); line-height: 1.6;">
@@ -2554,9 +2615,9 @@ function revealHealthTable() {
 }
 
 /** Does a row satisfy one of the panel drill-downs? */
-function matchesPanelFilter(res, filter, mode) {
+function matchesPanelFilter(res, filter, mode, windowDaysMap) {
     if (!filter || !filter.kind) return true;
-    if (filter.kind === 'severity') return matchesSeverityCell(res, mode, filter.overallStatus, filter.count);
+    if (filter.kind === 'severity') return matchesSeverityCell(res, mode, filter.overallStatus, filter.count, windowDaysMap);
     if (filter.kind === 'trend') {
         if (filter.overallStatus && res.overallHealth !== filter.overallStatus) return false;
         // The panel's overall Trend counts only plots with a current verdict, so its
@@ -2566,7 +2627,7 @@ function matchesPanelFilter(res, filter, mode) {
     }
     if (filter.kind === 'coverage') {
         if (filter.overallStatus && res.overallHealth !== filter.overallStatus) return false;
-        return isPartialCoverage(res, mode);
+        return isPartialCoverage(res, mode, windowDaysMap);
     }
     if (filter.kind === 'indicatorStatus') {
         // The driving-indicator count is "indicator at status, among plots in one
@@ -2712,7 +2773,7 @@ function renderHealthSatelliteTable(results) {
     // Status filters run here, after decorateOverallHealth has stamped overallHealth:
     // the Overall filter reads that field, so it must not run before it exists.
     if (activeHealthFilter && activeHealthFilter.kind) {
-        displayResults = displayResults.filter(r => matchesPanelFilter(r, activeHealthFilter, mode));
+        displayResults = displayResults.filter(r => matchesPanelFilter(r, activeHealthFilter, mode, buildHealthWindowDaysMap()));
     }
 
     const statusFilterCount = countActiveStatusFilters(healthTableStatusFilters);
@@ -3051,8 +3112,9 @@ function renderHealthSatelliteTable(results) {
                 </td>
             `;
 
-            const crit = getCriticalIndicators(res, mode);
-            const sub = getSubOptimalIndicators(res, mode);
+            const affectedWindows = buildHealthWindowDaysMap();
+            const crit = getCriticalIndicators(res, mode, affectedWindows);
+            const sub = getSubOptimalIndicators(res, mode, affectedWindows);
             const chip = (t, color) => `<span style="display: inline-block; font-size: 0.68rem; font-weight: 700; padding: 1px 5px; margin: 1px 2px 1px 0; border-radius: 3px; background: ${color}22; color: ${color}; border: 1px solid ${color}55;">${getHealthTypeLabel(t, mode)}</span>`;
             const chips = crit.map(t => chip(t, '#ef4444')).join('') + sub.map(t => chip(t, '#f59e0b')).join('');
             affectedCellHtml = `<td style="padding: 0.75rem;">${chips || '<span style="color: var(--text-secondary);">-</span>'}</td>`;
@@ -4189,6 +4251,7 @@ if (typeof module !== 'undefined') {
         getHealthTrendColor,
         getHealthTrendIcon,
         getIndicatorsAtStatus,
+        indicatorWithinOwnWindow,
         getCriticalIndicators,
         getSubOptimalIndicators,
         getSeverityBreakdown,
@@ -4200,6 +4263,7 @@ if (typeof module !== 'undefined') {
         OVERALL_DRIVING_STATUS,
         getDrivingIndicator,
         summarizeHealthTrend,
+        buildHealthTrendSummary,
         getTrendEligibleResults,
         mapAppStressStatus,
         appMetricTypeFor,
