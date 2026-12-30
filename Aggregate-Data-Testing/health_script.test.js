@@ -6,7 +6,7 @@ const { selectYieldPredictionParameters, extractGrowthStageData } = require('../
 // Ratchets forward to tests.length after every task — represents "tests that existed
 // before the CURRENT task's changes", not a fixed historical constant. If this is not
 // bumped, "new" count keeps counting tests added in past sessions as if they were new.
-const baselineCount = 90;
+const baselineCount = 91;
 
 const tests = [
     {
@@ -3901,6 +3901,69 @@ const tests = [
             const copy = Object.assign({}, health, { sentinelNutrition: '-' });
             healthScript.decorateOverallHealth([copy], V, true, W);
             assert.deepStrictEqual(copy.overallContributors, ['greenness', 'water']);
+        }
+    },
+    {
+        name: 'Affected Indicators lists only what is causing the plot status',
+        fn: () => {
+            const V = 'cropMetricsV2';
+            const W = { greenness: 15, nitrogen: 15, water: 15, germination: 30 };
+            const ago = (n) => { const d = new Date(); d.setHours(0,0,0,0); d.setDate(d.getDate() - n); return d.toISOString(); };
+            const mk = (n, o) => Object.assign({
+                plotName: 'P' + n, isHarvested: 'No', isPreGermination: 'No', isPreGerminationV2: 'No',
+                inGerminationWindow: 'No', planetV2Date: '-', sentinelV2Date: ago(1),
+                sentinelVigor: 'optimal', sentinelNutrition: 'optimal', sentinelWaterStatus: 'optimal',
+                planetGermination: '-', planetGermDate: '-', sentinelGermination: '-', plGermination: '-'
+            }, o || {});
+            const aff = (r) => healthScript.getAffectedIndicators(r, V, W);
+
+            // Reproduces RS Germination Sort A 12|CA-1: Critical water alongside
+            // Sub-Optimal vigor and nutrition. Only the Critical one causes High Stress.
+            const high = mk(1, { sentinelVigor: 'subOptimal', sentinelNutrition: 'subOptimal', sentinelWaterStatus: 'critical' });
+            healthScript.decorateOverallHealth([high], V, false, W);
+            assert.strictEqual(high.overallHealth, 'High Stress');
+            assert.deepStrictEqual(aff(high).types, ['water'],
+                'Sub-Optimal readings are not what made the plot High Stress');
+            assert.strictEqual(aff(high).status, 'Critical');
+
+            // Moderate Stress lists its Sub-Optimal indicators
+            const mod = mk(2, { sentinelVigor: 'subOptimal', sentinelNutrition: 'subOptimal' });
+            healthScript.decorateOverallHealth([mod], V, false, W);
+            assert.strictEqual(mod.overallHealth, 'Moderate Stress');
+            assert.deepStrictEqual(aff(mod).types, ['greenness', 'nitrogen']);
+            assert.strictEqual(aff(mod).status, 'Sub-Optimal');
+
+            // A Normal plot has nothing affected - Optimal is not an affliction
+            const normal = mk(3);
+            healthScript.decorateOverallHealth([normal], V, false, W);
+            assert.strictEqual(normal.overallHealth, 'Normal');
+            assert.deepStrictEqual(aff(normal).types, []);
+            assert.strictEqual(aff(normal).status, '-');
+
+            // No verdict at all -> nothing to blame
+            const pre = mk(4, { isPreGerminationV2: 'Yes', sentinelVigor: 'critical' });
+            healthScript.decorateOverallHealth([pre], V, false, W);
+            assert.deepStrictEqual(aff(pre).types, []);
+
+            // Germination-driven plots name germination, and only when it drives
+            const germ = mk(5, {
+                inGerminationWindow: 'Yes', sentinelVigor: 'critical',
+                planetGermination: 'needsAttention', planetGermDate: ago(1), plGermination: 'needsAttention'
+            });
+            healthScript.decorateOverallHealth([germ], V, true, W);
+            assert.deepStrictEqual(aff(germ).types, ['germination']);
+
+            // The column and the severity breakdown must never name different counts
+            const rows = [high, mod, normal, germ];
+            healthScript.decorateOverallHealth(rows, V, true, W);
+            healthScript.getAllSeverityBreakdowns(rows, V, W).forEach(b => {
+                if (b.driving === 'Optimal') return;
+                const fromColumn = rows
+                    .filter(r => r.overallHealth === b.status)
+                    .reduce((sum, r) => sum + (aff(r).types.length > 0 ? 1 : 0), 0);
+                assert.strictEqual(b.one + b.two + b.three, fromColumn,
+                    `${b.status}: breakdown counts ${b.one + b.two + b.three} plots, column shows chips on ${fromColumn}`);
+            });
         }
     },
 ];

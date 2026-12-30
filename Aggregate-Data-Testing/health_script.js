@@ -1131,6 +1131,23 @@ var OVERALL_DRIVING_STATUS = {
 };
 
 /**
+ * The indicators that are CAUSING this plot's status - the ones at its bucket's driving
+ * status, and only those.
+ *
+ * A High Stress plot is High Stress because something is Critical; a Sub-Optimal
+ * reading alongside it is not what put it there, so listing it overstates the damage
+ * and disagrees with the severity breakdown, which counts the driving status alone.
+ * A Normal plot has nothing affected: `Optimal` is not an affliction.
+ */
+function getAffectedIndicators(res, mode, windowDaysMap) {
+    const none = { types: [], status: '-' };
+    if (!res || mode !== HEALTH_MODE_V2) return none;
+    const driving = OVERALL_DRIVING_STATUS[res.overallHealth];
+    if (!driving || driving === 'Optimal') return none;
+    return { types: getIndicatorsAtStatus(res, mode, driving, windowDaysMap), status: driving };
+}
+
+/**
  * Plots in one Overall bucket, grouped by how many indicators sit at that bucket's
  * driving status (1 / 2 / 3), mirroring the app's Severity Breakdown.
  */
@@ -3295,10 +3312,12 @@ function renderHealthSatelliteTable(results) {
             `;
 
             const affectedWindows = buildHealthWindowDaysMap();
-            const crit = getCriticalIndicators(res, mode, affectedWindows);
-            const sub = getSubOptimalIndicators(res, mode, affectedWindows);
+            // Only the indicators driving the plot's status, so this cell and the
+            // severity breakdown always name the same ones.
+            const affected = getAffectedIndicators(res, mode, affectedWindows);
+            const affectedColor = affected.status === 'Critical' ? '#ef4444' : '#f59e0b';
             const chip = (t, color) => `<span style="display: inline-block; font-size: 0.68rem; font-weight: 700; padding: 1px 5px; margin: 1px 2px 1px 0; border-radius: 3px; background: ${color}22; color: ${color}; border: 1px solid ${color}55;">${getHealthTypeLabel(t, mode)}</span>`;
-            const chips = crit.map(t => chip(t, '#ef4444')).join('') + sub.map(t => chip(t, '#f59e0b')).join('');
+            const chips = affected.types.map(t => chip(t, affectedColor)).join('');
             affectedCellHtml = `<td style="padding: 0.75rem;">${chips || '<span style="color: var(--text-secondary);">-</span>'}</td>`;
         }
 
@@ -4443,6 +4462,7 @@ if (typeof module !== 'undefined') {
         indicatorWithinOwnWindow,
         getOverallContributors,
         getContributorStatus,
+        getAffectedIndicators,
         getCriticalIndicators,
         getSubOptimalIndicators,
         getSeverityBreakdown,
