@@ -818,3 +818,9 @@ select:disabled {
     width: 1px;
     background: var(--border-color);
 }
+
+/* Multi-select status filter panels in the Crop Health base table.
+   list-style:none alone leaves Chrome's own disclosure triangle, which would sit
+   beside the caret the summary already draws. */
+.health-filter-summary::-webkit-details-marker { display: none; }
+.health-filter-summary::marker { content: ''; }

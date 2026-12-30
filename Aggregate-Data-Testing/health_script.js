@@ -618,10 +618,37 @@ function hasLegacyDeviations(record) {
  * every row containing "a" or "2". Use commas (or newlines) to OR several terms, which
  * is what a pasted list of plot names or CA IDs looks like.
  */
-/** Base-table status filters, one per column. '' means "All". Survives re-renders. */
-var healthTableStatusFilters = { overall: '', greenness: '', nitrogen: '', water: '', germination: '' };
+/**
+ * Base-table status filters, one per column. Each holds an ARRAY of selected values;
+ * an empty array means "All". Values within a column OR together, columns AND together.
+ * Lives here rather than in the DOM because the table is re-rendered by innerHTML.
+ */
+var healthTableStatusFilters = {
+    overall: [], greenness: [], nitrogen: [], water: [], germination: [],
+    germWindow: [], preGermination: []
+};
+
+/** Which filter panel is open, so a re-render does not close it mid-selection. */
+var healthOpenFilterPanel = '';
 
 var HEALTH_NO_DATA_FILTER = 'No Data';
+
+/**
+ * Germination lifecycle columns. These are not statuses from `getHealthCategories`;
+ * they describe where the plot sits in the germination timeline, which is what decides
+ * whether its indicator readings are used at all.
+ */
+var HEALTH_LIFECYCLE_FILTERS = {
+    germWindow: ['Open', 'Closed', 'No Window'],
+    preGermination: ['Yes', 'No']
+};
+
+/** A filter value as an array, so a legacy single string still works. */
+function toStatusFilterArray(val) {
+    if (Array.isArray(val)) return val.filter(v => v !== '' && v !== null && v !== undefined);
+    if (val === '' || val === null || val === undefined) return [];
+    return [val];
+}
 
 /** A status as the filter compares it: every empty form collapses to 'No Data'. */
 function normalizeFilterStatus(val) {
@@ -629,24 +656,36 @@ function normalizeFilterStatus(val) {
     return val;
 }
 
-/** The status a row currently shows for one column, under the active mode. */
+/** The value a row currently shows for one filter column, under the active mode. */
 function getRowStatusForFilter(res, type, mode) {
     if (!res) return HEALTH_NO_DATA_FILTER;
+    if (type === 'germWindow') {
+        // A window cannot exist without germination data, so '-' is "no window", a
+        // distinct answer from "closed" - the plot never had one.
+        if (res.inGerminationWindow === 'Yes') return 'Open';
+        if (res.inGerminationWindow === 'No') return 'Closed';
+        return 'No Window';
+    }
+    if (type === 'preGermination') {
+        const v = getPreGerminationForMode(res, mode);
+        return (v === 'Yes' || v === 'No') ? v : HEALTH_NO_DATA_FILTER;
+    }
     if (type === 'overall') return normalizeFilterStatus(res.overallHealth);
     const m = getHealthMetricForPlot(res, type, mode);
     return normalizeFilterStatus(m && m.status);
 }
 
 /**
- * Status filters AND together, so a tester can ask for e.g. Crop Vigor Critical AND
- * Overall High Stress and see only the plots driving that combination.
+ * Status filters AND across columns and OR within a column, so a tester can ask for
+ * e.g. Crop Vigor (Critical OR Sub-Optimal) AND germination window Open.
  */
 function matchesStatusFilters(res, filters, mode) {
     if (!filters) return true;
     return Object.keys(filters).every(type => {
-        const want = filters[type];
-        if (!want) return true;
-        return getRowStatusForFilter(res, type, mode) === normalizeFilterStatus(want);
+        const want = toStatusFilterArray(filters[type]);
+        if (want.length === 0) return true;
+        const have = getRowStatusForFilter(res, type, mode);
+        return want.some(w => normalizeFilterStatus(w) === have);
     });
 }
 
@@ -655,24 +694,63 @@ function filterResultsByStatus(results, filters, mode) {
     return results.filter(r => matchesStatusFilters(r, filters, mode));
 }
 
+/** How many COLUMNS are narrowing, not how many values are ticked. */
 function countActiveStatusFilters(filters) {
     if (!filters) return 0;
-    return Object.keys(filters).filter(k => !!filters[k]).length;
+    return Object.keys(filters).filter(k => toStatusFilterArray(filters[k]).length > 0).length;
 }
 
 /** Which columns offer a status filter, given the mode and what is on screen. */
 function getStatusFilterTypes(mode, showGermination) {
     const types = (mode === HEALTH_MODE_V2) ? ['overall', 'greenness', 'nitrogen', 'water'] : ['greenness', 'nitrogen', 'water'];
-    return showGermination ? types.concat('germination') : types;
+    const withGerm = showGermination ? types.concat(['germination', 'germWindow']) : types;
+    return withGerm.concat('preGermination');
 }
 
-function handleHealthStatusFilterChange(type, value) {
-    healthTableStatusFilters[type] = value || '';
+/** Every value one filter column offers, in the order it is shown. */
+function getStatusFilterOptions(type, mode) {
+    if (HEALTH_LIFECYCLE_FILTERS[type]) return HEALTH_LIFECYCLE_FILTERS[type].slice();
+    return getHealthCategories(type, mode).concat([HEALTH_NO_DATA_FILTER]);
+}
+
+/** Column heading for a filter. */
+function getStatusFilterLabel(type, mode) {
+    if (type === 'germWindow') return 'Germination Window';
+    if (type === 'preGermination') return 'Pre-Germination';
+    return getHealthTypeLabel(type, mode);
+}
+
+/** Label for one option within a filter column. */
+function getStatusFilterOptionLabel(type, mode, value) {
+    if (type === 'germWindow') return value === 'No Window' ? 'No window' : `Window ${value.toLowerCase()}`;
+    if (type === 'preGermination') return value === 'Yes' ? 'Yes (pre-germination)' : 'No';
+    if (value === HEALTH_NO_DATA_FILTER) return HEALTH_NO_DATA_FILTER;
+    return getHealthCategoryLabel(type, mode, value);
+}
+
+/** Tick or untick one value in one column. */
+function handleHealthStatusFilterToggle(type, value, checked) {
+    const cur = toStatusFilterArray(healthTableStatusFilters[type]).slice();
+    const at = cur.indexOf(value);
+    if (checked && at === -1) cur.push(value);
+    if (!checked && at !== -1) cur.splice(at, 1);
+    healthTableStatusFilters[type] = cur;
+    if (currentHealthResults) renderHealthSatelliteTable(currentHealthResults);
+}
+
+/** Remember which panel is open, without re-rendering. */
+function setHealthFilterPanelOpen(type, isOpen) {
+    healthOpenFilterPanel = isOpen ? type : (healthOpenFilterPanel === type ? '' : healthOpenFilterPanel);
+}
+
+/** Clear one column back to All. */
+function clearHealthStatusFilterColumn(type) {
+    healthTableStatusFilters[type] = [];
     if (currentHealthResults) renderHealthSatelliteTable(currentHealthResults);
 }
 
 function clearHealthStatusFilters() {
-    Object.keys(healthTableStatusFilters).forEach(k => { healthTableStatusFilters[k] = ''; });
+    Object.keys(healthTableStatusFilters).forEach(k => { healthTableStatusFilters[k] = []; });
     if (currentHealthResults) renderHealthSatelliteTable(currentHealthResults);
 }
 
@@ -2584,7 +2662,7 @@ function showHealthDrillDown(metric, status, plots) {
  * not match the number on the card.
  */
 function clearHealthTableNarrowing() {
-    Object.keys(healthTableStatusFilters).forEach(k => { healthTableStatusFilters[k] = ''; });
+    Object.keys(healthTableStatusFilters).forEach(k => { healthTableStatusFilters[k] = []; });
     const search = (typeof document !== 'undefined') ? document.getElementById('health-plot-search') : null;
     if (search) search.value = '';
 }
@@ -2894,25 +2972,49 @@ function renderHealthSatelliteTable(results) {
     const statusFilterBarHtml = (() => {
         const types = getStatusFilterTypes(mode, !!showGermination);
         const selects = types.map(t => {
-            const current = healthTableStatusFilters[t] || '';
-            const opts = [`<option value=""${current === '' ? ' selected' : ''}>All</option>`]
-                .concat(getHealthCategories(t, mode).map(c => {
-                    const label = getHealthCategoryLabel(t, mode, c);
-                    return `<option value="${c}"${current === c ? ' selected' : ''}>${label}</option>`;
-                }))
-                .concat([`<option value="${HEALTH_NO_DATA_FILTER}"${current === HEALTH_NO_DATA_FILTER ? ' selected' : ''}>No Data</option>`])
-                .join('');
-            const active = current !== '';
+            const picked = toStatusFilterArray(healthTableStatusFilters[t]);
+            const active = picked.length > 0;
+            const isOpen = healthOpenFilterPanel === t;
+            // Summary says what is on without opening the panel: one value by name,
+            // several by count, so a narrowed column is never silently narrowed.
+            const summary = picked.length === 0
+                ? 'All'
+                : (picked.length === 1 ? getStatusFilterOptionLabel(t, mode, picked[0]) : `${picked.length} selected`);
+            const boxes = getStatusFilterOptions(t, mode).map(c => {
+                const on = picked.indexOf(c) !== -1;
+                return `
+                    <label style="display: flex; align-items: center; gap: 0.45rem; padding: 0.25rem 0.1rem;
+                                  font-size: 0.78rem; color: var(--text-primary); cursor: pointer; white-space: nowrap;">
+                        <input type="checkbox" ${on ? 'checked' : ''}
+                            onchange="handleHealthStatusFilterToggle('${t}', '${String(c).replace(/'/g, "\\'")}', this.checked)"
+                            style="cursor: pointer;">
+                        <span>${getStatusFilterOptionLabel(t, mode, c)}</span>
+                    </label>`;
+            }).join('');
             return `
-                <label style="display: flex; align-items: center; gap: 0.35rem; font-size: 0.78rem; color: var(--text-secondary);">
-                    <span style="white-space: nowrap;">${getHealthTypeLabel(t, mode)}</span>
-                    <select onchange="handleHealthStatusFilterChange('${t}', this.value)"
-                        style="padding: 0.25rem 0.4rem; font-size: 0.78rem; border-radius: 4px; color: var(--text-primary);
-                               background: rgba(0,0,0,0.25);
-                               border: 1px solid ${active ? '#06b6d4' : 'var(--border-color)'};">
-                        ${opts}
-                    </select>
-                </label>`;
+                <div style="display: flex; align-items: center; gap: 0.35rem; font-size: 0.78rem; color: var(--text-secondary);">
+                    <span style="white-space: nowrap;">${getStatusFilterLabel(t, mode)}</span>
+                    <details ${isOpen ? 'open' : ''} ontoggle="setHealthFilterPanelOpen('${t}', this.open)"
+                             style="position: relative;">
+                        <summary class="health-filter-summary" style="list-style: none; cursor: pointer; padding: 0.25rem 0.5rem; border-radius: 4px;
+                                        min-width: 86px; color: var(--text-primary); background: rgba(0,0,0,0.25);
+                                        border: 1px solid ${active ? '#06b6d4' : 'var(--border-color)'};">
+                            ${summary} <span style="opacity: 0.6;">&#9662;</span>
+                        </summary>
+                        <div style="position: absolute; z-index: 30; top: calc(100% + 4px); left: 0; min-width: 190px;
+                                    padding: 0.5rem 0.6rem; border-radius: 6px; background: #0f2630;
+                                    border: 1px solid rgba(6, 182, 212, 0.45); box-shadow: 0 8px 20px rgba(0,0,0,0.45);">
+                            ${boxes}
+                            ${active ? `
+                                <button onclick="clearHealthStatusFilterColumn('${t}')"
+                                    style="margin-top: 0.4rem; width: 100%; padding: 0.25rem; font-size: 0.72rem;
+                                           border-radius: 4px; background: transparent; cursor: pointer;
+                                           border: 1px solid var(--border-color); color: var(--text-secondary);">
+                                    Clear this filter
+                                </button>` : ''}
+                        </div>
+                    </details>
+                </div>`;
         }).join('');
 
         return `
@@ -4287,6 +4389,11 @@ if (typeof module !== 'undefined') {
         countActiveStatusFilters,
         getStatusFilterTypes,
         HEALTH_NO_DATA_FILTER,
+        HEALTH_LIFECYCLE_FILTERS,
+        toStatusFilterArray,
+        getStatusFilterOptions,
+        getStatusFilterLabel,
+        getStatusFilterOptionLabel,
         filterResultsByPlotSearch,
         mapAppTrend,
         buildHealthHistory,

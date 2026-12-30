@@ -6,7 +6,7 @@ const { selectYieldPredictionParameters, extractGrowthStageData } = require('../
 // Ratchets forward to tests.length after every task — represents "tests that existed
 // before the CURRENT task's changes", not a fixed historical constant. If this is not
 // bumped, "new" count keeps counting tests added in past sessions as if they were new.
-const baselineCount = 88;
+const baselineCount = 89;
 
 const tests = [
     {
@@ -3135,12 +3135,15 @@ const tests = [
         name: 'Status filter columns follow the display mode',
         fn: () => {
             const g = healthScript.getStatusFilterTypes;
-            // Overall only exists in V2 mode
-            assert.deepStrictEqual(g('cropMetricsV2', false), ['overall', 'greenness', 'nitrogen', 'water']);
+            // Overall only exists in V2 mode; Pre-Germination is always offered, and the
+            // germination window filter only when germination data is on screen.
+            assert.deepStrictEqual(g('cropMetricsV2', false),
+                ['overall', 'greenness', 'nitrogen', 'water', 'preGermination']);
             assert.deepStrictEqual(g('cropMetricsV2', true),
-                ['overall', 'greenness', 'nitrogen', 'water', 'germination']);
-            assert.deepStrictEqual(g('legacy', false), ['greenness', 'nitrogen', 'water']);
-            assert.deepStrictEqual(g('rawIndex', true), ['greenness', 'nitrogen', 'water', 'germination']);
+                ['overall', 'greenness', 'nitrogen', 'water', 'germination', 'germWindow', 'preGermination']);
+            assert.deepStrictEqual(g('legacy', false), ['greenness', 'nitrogen', 'water', 'preGermination']);
+            assert.deepStrictEqual(g('rawIndex', true),
+                ['greenness', 'nitrogen', 'water', 'germination', 'germWindow', 'preGermination']);
 
             // The options offered per column are the mode's own categories
             assert.deepStrictEqual(healthScript.getHealthCategories('greenness', 'cropMetricsV2'),
@@ -3726,6 +3729,88 @@ const tests = [
             // The banner names the card it came from
             assert.ok(healthScript.describePanelFilter({ kind: 'analyzed', type: 'overall' }, V)
                 .indexOf('Overall Health') !== -1);
+        }
+    },
+    {
+        name: 'Status filters are multi-select and cover the germination lifecycle',
+        fn: () => {
+            const V = 'cropMetricsV2';
+            const mk = (n, over) => Object.assign({
+                plotName: 'P' + n, isHarvested: 'No', isPreGermination: 'No', isPreGerminationV2: 'No',
+                inGerminationWindow: 'No', planetV2Date: '-', sentinelV2Date: '2026-12-27T00:00:00Z',
+                sentinelVigor: 'optimal', sentinelNutrition: 'optimal', sentinelWaterStatus: 'optimal',
+                planetGermination: '-', planetGermDate: '-', sentinelGermination: '-', plGermination: '-'
+            }, over || {});
+
+            const A = healthScript.toStatusFilterArray;
+            assert.deepStrictEqual(A([]), []);
+            assert.deepStrictEqual(A(''), [], 'All means no narrowing');
+            assert.deepStrictEqual(A(null), []);
+            assert.deepStrictEqual(A('Normal'), ['Normal'], 'A legacy single value still works');
+            assert.deepStrictEqual(A(['a', '', 'b']), ['a', 'b'], 'Empty entries never narrow');
+
+            // --- OR within a column
+            const rows = [
+                mk(1, { sentinelVigor: 'critical' }),
+                mk(2, { sentinelVigor: 'subOptimal' }),
+                mk(3, { sentinelVigor: 'optimal' })
+            ];
+            healthScript.decorateOverallHealth(rows, V, false, null);
+            const f = (filters) => healthScript.filterResultsByStatus(rows, filters, V).map(r => r.plotName);
+            assert.deepStrictEqual(f({ greenness: ['Critical', 'Sub-Optimal'] }), ['P1', 'P2'],
+                'Two values in one column OR together');
+            assert.deepStrictEqual(f({ greenness: ['Critical'] }), ['P1']);
+            assert.deepStrictEqual(f({ greenness: [] }), ['P1', 'P2', 'P3'], 'Empty column is All');
+
+            // --- AND across columns
+            assert.deepStrictEqual(
+                f({ greenness: ['Critical', 'Sub-Optimal'], overall: ['High Stress'] }), ['P1'],
+                'Columns AND even when each offers several values');
+
+            // --- germination window lifecycle
+            const S = (res, type) => healthScript.getRowStatusForFilter(res, type, V);
+            assert.strictEqual(S(mk(4, { inGerminationWindow: 'Yes' }), 'germWindow'), 'Open');
+            assert.strictEqual(S(mk(5, { inGerminationWindow: 'No' }), 'germWindow'), 'Closed');
+            assert.strictEqual(S(mk(6, { inGerminationWindow: '-' }), 'germWindow'), 'No Window',
+                'A window cannot exist without germination data, so this is not "closed"');
+
+            const lifeRows = [
+                mk(7, { inGerminationWindow: 'Yes' }),
+                mk(8, { inGerminationWindow: 'No' }),
+                mk(9, { inGerminationWindow: '-' })
+            ];
+            const lf = (filters) => healthScript.filterResultsByStatus(lifeRows, filters, V).map(r => r.plotName);
+            assert.deepStrictEqual(lf({ germWindow: ['Open'] }), ['P7']);
+            assert.deepStrictEqual(lf({ germWindow: ['Closed'] }), ['P8']);
+            assert.deepStrictEqual(lf({ germWindow: ['No Window'] }), ['P9']);
+            assert.deepStrictEqual(lf({ germWindow: ['Open', 'Closed'] }), ['P7', 'P8']);
+
+            // --- pre-germination reads the active mode's own flag
+            assert.strictEqual(S(mk(10, { isPreGerminationV2: 'Yes', isPreGermination: 'No' }), 'preGermination'), 'Yes');
+            assert.strictEqual(S(mk(11, { isPreGerminationV2: '-', isPreGermination: 'Yes' }), 'preGermination'), 'Yes',
+                'Falls back to the v1 flag when v2 did not load');
+            assert.strictEqual(S(mk(12, { isPreGerminationV2: '-', isPreGermination: '-' }), 'preGermination'), 'No Data');
+
+            // --- counting drives the "Clear N" button: columns, not values
+            const c = healthScript.countActiveStatusFilters;
+            assert.strictEqual(c({ greenness: ['Critical', 'Sub-Optimal'] }), 1,
+                'Two values in one column is still one narrowed column');
+            assert.strictEqual(c({ greenness: ['Critical'], germWindow: ['Open'] }), 2);
+            assert.strictEqual(c({ greenness: [], germWindow: [] }), 0);
+            assert.strictEqual(c({ greenness: 'Critical' }), 1, 'A legacy single value still counts');
+
+            // --- option lists and labels
+            assert.deepStrictEqual(healthScript.getStatusFilterOptions('germWindow', V),
+                ['Open', 'Closed', 'No Window']);
+            assert.deepStrictEqual(healthScript.getStatusFilterOptions('preGermination', V), ['Yes', 'No']);
+            assert.deepStrictEqual(healthScript.getStatusFilterOptions('greenness', V),
+                ['Optimal', 'Sub-Optimal', 'Critical', 'No Data'],
+                'A status column still offers No Data');
+            assert.strictEqual(healthScript.getStatusFilterLabel('germWindow', V), 'Germination Window');
+            assert.strictEqual(healthScript.getStatusFilterLabel('preGermination', V), 'Pre-Germination');
+            assert.strictEqual(healthScript.getStatusFilterLabel('greenness', V), 'Crop Vigor');
+            assert.strictEqual(healthScript.getStatusFilterOptionLabel('germWindow', V, 'Open'), 'Window open');
+            assert.strictEqual(healthScript.getStatusFilterOptionLabel('germWindow', V, 'No Window'), 'No window');
         }
     },
 ];
