@@ -665,7 +665,16 @@ function normalizeFilterStatus(val) {
     return val;
 }
 
-/** The value a row currently shows for one filter column, under the active mode. */
+/**
+ * The value a row shows for one filter column, under the active mode.
+ *
+ * For the three health indicators in V2 mode this is the status **as the dashboard
+ * used it**, not the raw reading: an indicator that is not a contributor - suppressed
+ * because the germination window is open, or stale against its own analysis window -
+ * reports `No Data`. Filtering must follow the same health logic as the status itself,
+ * or `Crop Vigor: Critical` returns plots whose Crop Vigor was never considered.
+ * The raw per-provider readings stay visible in that plot's own column.
+ */
 function getRowStatusForFilter(res, type, mode) {
     if (!res) return HEALTH_NO_DATA_FILTER;
     if (type === 'germWindow') {
@@ -680,6 +689,10 @@ function getRowStatusForFilter(res, type, mode) {
         return (v === 'Yes' || v === 'No') ? v : HEALTH_NO_DATA_FILTER;
     }
     if (type === 'overall') return normalizeFilterStatus(res.overallHealth);
+    if (mode === HEALTH_MODE_V2 && ['greenness', 'nitrogen', 'water'].indexOf(type) !== -1) {
+        if (getOverallContributors(res, mode).indexOf(type) === -1) return HEALTH_NO_DATA_FILTER;
+        return normalizeFilterStatus(getContributorStatus(res, type, mode));
+    }
     const m = getHealthMetricForPlot(res, type, mode);
     return normalizeFilterStatus(m && m.status);
 }
@@ -2894,30 +2907,10 @@ function renderHealthSatelliteTable(results) {
         const windowInput = document.getElementById(`health-${type}-window`);
         const windowDays = windowInput ? parseInt(windowInput.value, 10) : (type === 'germination' ? 30 : 15);
 
-        const germWindowGated = (mode === HEALTH_MODE_V2) && ['greenness', 'nitrogen', 'water'].indexOf(type) !== -1;
-
         filteredResults = filteredResults.filter(res => {
-            const metric = getHealthMetricForPlot(res, type, mode);
-            const plotStatus = metric.status;
-            const date = metric.date;
-
-            if (germWindowGated && res.inGerminationWindow === 'Yes') {
-                return status === GERM_WINDOW_EXCLUSION;
-            }
-
-            if (plotStatus === "-" || plotStatus === "No Data") {
-                return status === 'No Data';
-            }
-
-            const isHarvested = res.isHarvested === 'Yes';
-            const isWithinWindow = isWithinAnalysisWindow(date, windowDays);
-
-            let bucket = plotStatus;
-            if (!isHarvested && !isWithinWindow) {
-                bucket = `Excluded (${plotStatus})`;
-            }
-
-            return bucket === status;
+            // Same bucket decision the card itself used, so a slice of the pie opens
+            // exactly the plots it counted.
+            return getHealthKpiBucket(res, type, mode, windowDays) === status;
         });
     }
 

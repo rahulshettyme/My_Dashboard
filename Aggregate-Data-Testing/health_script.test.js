@@ -6,7 +6,7 @@ const { selectYieldPredictionParameters, extractGrowthStageData } = require('../
 // Ratchets forward to tests.length after every task — represents "tests that existed
 // before the CURRENT task's changes", not a fixed historical constant. If this is not
 // bumped, "new" count keeps counting tests added in past sessions as if they were new.
-const baselineCount = 91;
+const baselineCount = 92;
 
 const tests = [
     {
@@ -3964,6 +3964,69 @@ const tests = [
                 assert.strictEqual(b.one + b.two + b.three, fromColumn,
                     `${b.status}: breakdown counts ${b.one + b.two + b.three} plots, column shows chips on ${fromColumn}`);
             });
+        }
+    },
+    {
+        name: 'Indicator filters follow the health logic, not the raw reading',
+        fn: () => {
+            const V = 'cropMetricsV2';
+            const W = { greenness: 15, nitrogen: 15, water: 15, germination: 30 };
+            const ago = (n) => { const d = new Date(); d.setHours(0,0,0,0); d.setDate(d.getDate() - n); return d.toISOString(); };
+            const mk = (n, o) => Object.assign({
+                plotName: 'P' + n, isHarvested: 'No', isPreGermination: 'No', isPreGerminationV2: 'No',
+                inGerminationWindow: 'No', planetV2Date: '-', sentinelV2Date: ago(1),
+                sentinelVigor: 'optimal', sentinelNutrition: 'optimal', sentinelWaterStatus: 'optimal',
+                planetGermination: '-', planetGermDate: '-', sentinelGermination: '-', plGermination: '-'
+            }, o || {});
+
+            // caId 6006502: Crop Vigor reads Critical but the germination window is
+            // open, so that reading was never used and must not answer the filter.
+            const suppressed = mk(1, {
+                inGerminationWindow: 'Yes', sentinelVigor: 'critical',
+                planetGermination: 'needsAttention', planetGermDate: ago(1), plGermination: 'needsAttention'
+            });
+            // Genuinely Critical, window closed
+            const real = mk(2, { sentinelVigor: 'critical' });
+            // Critical but stale against its own 15-day window
+            const stale = mk(3, { sentinelVigor: 'critical', sentinelV2Date: ago(40) });
+            const rows = [suppressed, real, stale];
+            healthScript.decorateOverallHealth(rows, V, true, W);
+
+            assert.deepStrictEqual(
+                healthScript.filterResultsByStatus(rows, { greenness: ['Critical'] }, V).map(r => r.plotName),
+                ['P2'], 'Only the plot whose Crop Vigor was actually used');
+
+            assert.strictEqual(healthScript.getRowStatusForFilter(suppressed, 'greenness', V),
+                healthScript.HEALTH_NO_DATA_FILTER, 'Suppressed by the open germination window');
+            assert.strictEqual(healthScript.getRowStatusForFilter(stale, 'greenness', V),
+                healthScript.HEALTH_NO_DATA_FILTER, 'Stale against its own analysis window');
+            assert.strictEqual(healthScript.getRowStatusForFilter(real, 'greenness', V), 'Critical');
+
+            // The filter and the Affected Indicators column must agree on what counted
+            rows.forEach(r => {
+                const affected = healthScript.getAffectedIndicators(r, V, W).types;
+                ['greenness', 'nitrogen', 'water'].forEach(t => {
+                    const viaFilter = healthScript.getRowStatusForFilter(r, t, V);
+                    if (affected.indexOf(t) !== -1) {
+                        assert.notStrictEqual(viaFilter, healthScript.HEALTH_NO_DATA_FILTER,
+                            `${r.plotName}: ${t} is an affected indicator but the filter calls it No Data`);
+                    }
+                });
+            });
+
+            // The KPI card still separates WHY a reading was dropped, so the pie slice
+            // can open those plots even though the dropdown calls them No Data.
+            assert.strictEqual(healthScript.getHealthKpiBucket(suppressed, 'greenness', V, 15),
+                'Excluded (In Germination Window)');
+            assert.strictEqual(healthScript.getHealthKpiBucket(stale, 'greenness', V, 15), 'Excluded (Critical)');
+            assert.strictEqual(healthScript.getHealthKpiBucket(real, 'greenness', V, 15), 'Critical');
+
+            // Legacy and raw modes keep reading the raw value: contributors are V2-only
+            const legacyRow = { plotName: 'L1', isHarvested: 'No', isPreGermination: 'No',
+                inGerminationWindow: 'Yes', planetDate: ago(1), planetGreenness: 'high',
+                sentinelDate: '-', sentinelGreenness: '-' };
+            assert.notStrictEqual(healthScript.getRowStatusForFilter(legacyRow, 'greenness', 'legacy'),
+                undefined, 'Legacy mode still answers from the raw reading');
         }
     },
 ];
