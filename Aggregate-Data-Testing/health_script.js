@@ -634,7 +634,7 @@ function hasLegacyDeviations(record) {
  */
 var healthTableStatusFilters = {
     overall: [], greenness: [], nitrogen: [], water: [], germination: [],
-    germWindow: [], preGermination: []
+    germWindow: [], preGermination: [], affectedCount: []
 };
 
 /** Which filter panel is open, so a re-render does not close it mid-selection. */
@@ -651,6 +651,13 @@ var HEALTH_LIFECYCLE_FILTERS = {
     germWindow: ['Open', 'Closed', 'No Window'],
     preGermination: ['Yes', 'No']
 };
+
+/**
+ * How many indicators are driving the plot's status - the size of the Affected
+ * Indicators column, without caring which ones. Germination counts as the 4th
+ * indicator, so a germination-driven plot answers 1.
+ */
+var HEALTH_AFFECTED_COUNT_OPTIONS = ['0', '1', '2', '3'];
 
 /** A filter value as an array, so a legacy single string still works. */
 function toStatusFilterArray(val) {
@@ -687,6 +694,9 @@ function getRowStatusForFilter(res, type, mode) {
     if (type === 'preGermination') {
         const v = getPreGerminationForMode(res, mode);
         return (v === 'Yes' || v === 'No') ? v : HEALTH_NO_DATA_FILTER;
+    }
+    if (type === 'affectedCount') {
+        return String(getAffectedIndicators(res, mode).types.length);
     }
     if (type === 'overall') return normalizeFilterStatus(res.overallHealth);
     if (mode === HEALTH_MODE_V2 && ['greenness', 'nitrogen', 'water'].indexOf(type) !== -1) {
@@ -726,11 +736,14 @@ function countActiveStatusFilters(filters) {
 function getStatusFilterTypes(mode, showGermination) {
     const types = (mode === HEALTH_MODE_V2) ? ['overall', 'greenness', 'nitrogen', 'water'] : ['greenness', 'nitrogen', 'water'];
     const withGerm = showGermination ? types.concat(['germination', 'germWindow']) : types;
-    return withGerm.concat('preGermination');
+    // The Affected Indicators column only exists in V2 mode, so its count filter does too.
+    const withAffected = (mode === HEALTH_MODE_V2) ? withGerm.concat('affectedCount') : withGerm;
+    return withAffected.concat('preGermination');
 }
 
 /** Every value one filter column offers, in the order it is shown. */
 function getStatusFilterOptions(type, mode) {
+    if (type === 'affectedCount') return HEALTH_AFFECTED_COUNT_OPTIONS.slice();
     if (HEALTH_LIFECYCLE_FILTERS[type]) return HEALTH_LIFECYCLE_FILTERS[type].slice();
     return getHealthCategories(type, mode).concat([HEALTH_NO_DATA_FILTER]);
 }
@@ -739,11 +752,13 @@ function getStatusFilterOptions(type, mode) {
 function getStatusFilterLabel(type, mode) {
     if (type === 'germWindow') return 'Germination Window';
     if (type === 'preGermination') return 'Pre-Germination';
+    if (type === 'affectedCount') return 'Affected Indicators';
     return getHealthTypeLabel(type, mode);
 }
 
 /** Label for one option within a filter column. */
 function getStatusFilterOptionLabel(type, mode, value) {
+    if (type === 'affectedCount') return value === '0' ? 'None (0)' : `${value} indicator${value === '1' ? '' : 's'}`;
     if (type === 'germWindow') return value === 'No Window' ? 'No window' : `Window ${value.toLowerCase()}`;
     if (type === 'preGermination') return value === 'Yes' ? 'Yes (pre-germination)' : 'No';
     if (value === HEALTH_NO_DATA_FILTER) return HEALTH_NO_DATA_FILTER;
@@ -4435,6 +4450,7 @@ if (typeof module !== 'undefined') {
         getStatusFilterTypes,
         HEALTH_NO_DATA_FILTER,
         HEALTH_LIFECYCLE_FILTERS,
+        HEALTH_AFFECTED_COUNT_OPTIONS,
         toStatusFilterArray,
         getStatusFilterOptions,
         getStatusFilterLabel,

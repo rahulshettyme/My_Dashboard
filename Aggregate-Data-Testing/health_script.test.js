@@ -6,7 +6,7 @@ const { selectYieldPredictionParameters, extractGrowthStageData } = require('../
 // Ratchets forward to tests.length after every task — represents "tests that existed
 // before the CURRENT task's changes", not a fixed historical constant. If this is not
 // bumped, "new" count keeps counting tests added in past sessions as if they were new.
-const baselineCount = 92;
+const baselineCount = 93;
 
 const tests = [
     {
@@ -3137,10 +3137,12 @@ const tests = [
             const g = healthScript.getStatusFilterTypes;
             // Overall only exists in V2 mode; Pre-Germination is always offered, and the
             // germination window filter only when germination data is on screen.
+            // affectedCount rides with the V2-only Affected Indicators column
             assert.deepStrictEqual(g('cropMetricsV2', false),
-                ['overall', 'greenness', 'nitrogen', 'water', 'preGermination']);
+                ['overall', 'greenness', 'nitrogen', 'water', 'affectedCount', 'preGermination']);
             assert.deepStrictEqual(g('cropMetricsV2', true),
-                ['overall', 'greenness', 'nitrogen', 'water', 'germination', 'germWindow', 'preGermination']);
+                ['overall', 'greenness', 'nitrogen', 'water', 'germination', 'germWindow',
+                 'affectedCount', 'preGermination']);
             assert.deepStrictEqual(g('legacy', false), ['greenness', 'nitrogen', 'water', 'preGermination']);
             assert.deepStrictEqual(g('rawIndex', true),
                 ['greenness', 'nitrogen', 'water', 'germination', 'germWindow', 'preGermination']);
@@ -4027,6 +4029,75 @@ const tests = [
                 sentinelDate: '-', sentinelGreenness: '-' };
             assert.notStrictEqual(healthScript.getRowStatusForFilter(legacyRow, 'greenness', 'legacy'),
                 undefined, 'Legacy mode still answers from the raw reading');
+        }
+    },
+    {
+        name: 'Affected indicator COUNT filter matches the column and the severity cells',
+        fn: () => {
+            const V = 'cropMetricsV2';
+            const W = { greenness: 15, nitrogen: 15, water: 15, germination: 30 };
+            const ago = (n) => { const d = new Date(); d.setHours(0,0,0,0); d.setDate(d.getDate() - n); return d.toISOString(); };
+            const mk = (n, o) => Object.assign({
+                plotName: 'P' + n, isHarvested: 'No', isPreGermination: 'No', isPreGerminationV2: 'No',
+                inGerminationWindow: 'No', planetV2Date: '-', sentinelV2Date: ago(1),
+                sentinelVigor: 'optimal', sentinelNutrition: 'optimal', sentinelWaterStatus: 'optimal',
+                planetGermination: '-', planetGermDate: '-', sentinelGermination: '-', plGermination: '-'
+            }, o || {});
+            const rows = [
+                mk(1, { sentinelVigor: 'critical', sentinelNutrition: 'critical', sentinelWaterStatus: 'critical' }),
+                mk(2, { sentinelVigor: 'critical', sentinelNutrition: 'critical' }),
+                mk(3, { sentinelVigor: 'critical', sentinelNutrition: 'subOptimal' }),
+                mk(4, { sentinelVigor: 'subOptimal', sentinelNutrition: 'subOptimal' }),
+                mk(5),
+                mk(6, { inGerminationWindow: 'Yes', sentinelVigor: 'critical',
+                        planetGermination: 'needsAttention', planetGermDate: ago(1), plGermination: 'needsAttention' })
+            ];
+            healthScript.decorateOverallHealth(rows, V, true, W);
+            const f = (vals) => healthScript.filterResultsByStatus(rows, { affectedCount: vals }, V).map(r => r.plotName);
+
+            assert.deepStrictEqual(f(['0']), ['P5'], 'A Normal plot has nothing affected');
+            assert.deepStrictEqual(f(['1']), ['P3', 'P6'],
+                'One Critical beside a Sub-Optimal is 1; a germination-driven plot is also 1');
+            assert.deepStrictEqual(f(['2']), ['P2', 'P4'], 'Counts across buckets, not just High Stress');
+            assert.deepStrictEqual(f(['3']), ['P1']);
+            assert.deepStrictEqual(f(['2', '3']), ['P1', 'P2', 'P4'], 'Multi-select ORs the counts');
+            assert.deepStrictEqual(f([]), rows.map(r => r.plotName), 'Empty is All');
+
+            // ANDs with the other columns like every filter
+            assert.deepStrictEqual(
+                healthScript.filterResultsByStatus(rows, { affectedCount: ['1'], overall: ['High Stress'] }, V)
+                    .map(r => r.plotName), ['P3', 'P6']);
+
+            // The count IS the number of chips, for every row
+            rows.forEach(r => {
+                assert.strictEqual(
+                    healthScript.getRowStatusForFilter(r, 'affectedCount', V),
+                    String(healthScript.getAffectedIndicators(r, V, W).types.length),
+                    `${r.plotName}: filter value must equal the chip count`);
+            });
+
+            // ...and it agrees with the severity breakdown cell the plot sits in
+            healthScript.getAllSeverityBreakdowns(rows, V, W).forEach(b => {
+                if (b.driving === 'Optimal') return;
+                [[1, b.one], [2, b.two], [3, b.three]].forEach(([n, count]) => {
+                    const viaFilter = rows.filter(r =>
+                        r.overallHealth === b.status &&
+                        healthScript.getRowStatusForFilter(r, 'affectedCount', V) === String(n)).length;
+                    assert.strictEqual(viaFilter, count,
+                        `${b.status} / ${n}: panel ${count}, count filter ${viaFilter}`);
+                });
+            });
+
+            // Options and labels
+            assert.deepStrictEqual(healthScript.getStatusFilterOptions('affectedCount', V), ['0', '1', '2', '3']);
+            assert.strictEqual(healthScript.getStatusFilterLabel('affectedCount', V), 'Affected Indicators');
+            assert.strictEqual(healthScript.getStatusFilterOptionLabel('affectedCount', V, '0'), 'None (0)');
+            assert.strictEqual(healthScript.getStatusFilterOptionLabel('affectedCount', V, '1'), '1 indicator');
+            assert.strictEqual(healthScript.getStatusFilterOptionLabel('affectedCount', V, '2'), '2 indicators');
+
+            // Not offered outside V2, where there is no Affected Indicators column
+            assert.strictEqual(healthScript.getStatusFilterTypes('legacy', true).indexOf('affectedCount'), -1);
+            assert.strictEqual(healthScript.getStatusFilterTypes('rawIndex', true).indexOf('affectedCount'), -1);
         }
     },
 ];
