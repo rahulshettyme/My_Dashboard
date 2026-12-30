@@ -6,7 +6,7 @@ const { selectYieldPredictionParameters, extractGrowthStageData } = require('../
 // Ratchets forward to tests.length after every task — represents "tests that existed
 // before the CURRENT task's changes", not a fixed historical constant. If this is not
 // bumped, "new" count keeps counting tests added in past sessions as if they were new.
-const baselineCount = 87;
+const baselineCount = 88;
 
 const tests = [
     {
@@ -3641,6 +3641,91 @@ const tests = [
             assert.deepStrictEqual({ i: empty.improving, t: empty.total, e: empty.excluded }, { i: 0, t: 0, e: 0 });
             assert.strictEqual(f(rows).total, 9, 'No options: every plot, no verdict requirement');
             assert.strictEqual(f(rows, { overallStatus: 'Nonexistent' }).total, 0);
+        }
+    },
+    {
+        name: 'Plots Analyzed (Covered) opens exactly the plots the card counted',
+        fn: () => {
+            const V = 'cropMetricsV2';
+            const mk = (n, over) => Object.assign({
+                plotName: 'P' + n, isHarvested: 'No', isPreGermination: 'No', isPreGerminationV2: 'No',
+                inGerminationWindow: 'No', planetV2Date: '-', sentinelV2Date: '2026-12-27T00:00:00Z',
+                planetGermination: '-', planetGermDate: '-', sentinelGermination: '-', plGermination: '-'
+            }, over || {});
+
+            // The card's own count, derived exactly as renderHealthCategoryKPI derives it.
+            const cardTotal = (rows, type, days) => rows.filter(r =>
+                healthScript.getHealthCategories(type, V)
+                    .indexOf(healthScript.getHealthKpiBucket(r, type, V, days)) !== -1).length;
+
+            const rows = [
+                mk(1, { sentinelVigor: 'critical', sentinelNutrition: 'critical', sentinelWaterStatus: 'critical' }),
+                mk(2, { sentinelVigor: 'subOptimal', sentinelNutrition: 'optimal', sentinelWaterStatus: 'optimal' }),
+                mk(3, { sentinelVigor: 'optimal', sentinelNutrition: 'optimal', sentinelWaterStatus: 'optimal' }),
+                // No scored capture at all: No Data, so never analyzed
+                mk(4, { sentinelVigor: '-', sentinelNutrition: '-', sentinelWaterStatus: '-', sentinelV2Date: '-' })
+            ];
+            healthScript.decorateOverallHealth(rows, V, false, null);
+
+            const map = { greenness: 3650, nitrogen: 3650, water: 3650, germination: 3650 };
+            ['overall', 'greenness', 'nitrogen', 'water'].forEach(type => {
+                const total = cardTotal(rows, type, map[type]);
+                const opened = rows.filter(r => healthScript.matchesPanelFilter(
+                    r, { kind: 'analyzed', type: type, includeHarvested: false }, V, map));
+                assert.strictEqual(opened.length, total,
+                    `${type}: card says ${total}, drill-down opens ${opened.length}`);
+                assert.ok(total > 0, `${type} should count something`);
+                // The unscored plot is No Data, not analyzed
+                assert.ok(opened.every(r => r.plotName !== 'P4'), `${type} must not count the unscored plot`);
+            });
+
+            // A harvested plot is counted only when the card is counting harvested plots,
+            // so the snapshotted flag must gate the drill-down the same way.
+            const harvested = mk(5, {
+                isHarvested: 'Yes', sentinelVigor: 'optimal',
+                sentinelNutrition: 'optimal', sentinelWaterStatus: 'optimal'
+            });
+            healthScript.decorateOverallHealth([harvested], V, false, null);
+            assert.strictEqual(healthScript.matchesPanelFilter(
+                harvested, { kind: 'analyzed', type: 'overall', includeHarvested: false }, V, map), false,
+                'Harvested plot must not open when the card excluded it');
+            assert.strictEqual(healthScript.matchesPanelFilter(
+                harvested, { kind: 'analyzed', type: 'overall', includeHarvested: true }, V, map), true,
+                'Harvested plot must open when the card counted it');
+
+            // Pre-germination plots are outside the card's pool entirely
+            const preGerm = mk(6, {
+                isPreGerminationV2: 'Yes', sentinelVigor: 'optimal',
+                sentinelNutrition: 'optimal', sentinelWaterStatus: 'optimal'
+            });
+            healthScript.decorateOverallHealth([preGerm], V, false, null);
+            assert.strictEqual(healthScript.matchesPanelFilter(
+                preGerm, { kind: 'analyzed', type: 'overall', includeHarvested: true }, V, map), false,
+                'A pre-germination plot is never one of the analyzed plots');
+
+            // An out-of-window indicator reading is Excluded, not analyzed
+            const stale = mk(7, {
+                sentinelV2Date: '2020-01-01T00:00:00Z', sentinelVigor: 'optimal',
+                sentinelNutrition: 'optimal', sentinelWaterStatus: 'optimal'
+            });
+            assert.strictEqual(
+                healthScript.isAnalyzedForCard(stale, 'greenness', V, 15), false,
+                'A reading older than the window is Excluded, so not analyzed');
+            assert.strictEqual(
+                healthScript.getHealthKpiBucket(stale, 'greenness', V, 15), 'Excluded (Optimal)');
+
+            // The germination-window exclusion is not an analyzed bucket either
+            const inWindow = mk(8, {
+                inGerminationWindow: 'Yes', sentinelVigor: 'optimal',
+                sentinelNutrition: 'optimal', sentinelWaterStatus: 'optimal'
+            });
+            assert.strictEqual(healthScript.getHealthKpiBucket(inWindow, 'greenness', V, 3650),
+                'Excluded (In Germination Window)');
+            assert.strictEqual(healthScript.isAnalyzedForCard(inWindow, 'greenness', V, 3650), false);
+
+            // The banner names the card it came from
+            assert.ok(healthScript.describePanelFilter({ kind: 'analyzed', type: 'overall' }, V)
+                .indexOf('Overall Health') !== -1);
         }
     },
 ];

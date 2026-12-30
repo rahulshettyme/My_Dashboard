@@ -2182,6 +2182,40 @@ function effectiveWindowDays(type, res, windowDays) {
     return getOverallWindowDays();
 }
 
+/**
+ * Which bucket one plot falls into on a KPI card — the single source of truth behind
+ * both the card's counts and the `Plots Analyzed (Covered)` drill-down, so a cell and
+ * the table it opens can never disagree.
+ *
+ * Returns the germination-window exclusion, `No Data`, `Excluded (<Status>)`, or the
+ * plain status, which is the only form that counts as analyzed.
+ */
+function getHealthKpiBucket(res, type, mode, windowDays) {
+    if (!res) return 'No Data';
+    const germWindowGated = (mode === HEALTH_MODE_V2) && ['greenness', 'nitrogen', 'water'].indexOf(type) !== -1;
+    if (germWindowGated && res.inGerminationWindow === 'Yes') return GERM_WINDOW_EXCLUSION;
+
+    const metric = getHealthMetricForPlot(res, type, mode);
+    const status = metric.status;
+    if (status === '-' || status === 'No Data') return 'No Data';
+
+    // The Overall card applies no window of its own: its contributors were already
+    // filtered by their own windows inside resolveOverallHealthForPlot.
+    let isWithinWindow = true;
+    if (type !== 'overall') {
+        const days = effectiveWindowDays(type, res, windowDays);
+        isWithinWindow = days ? isWithinAnalysisWindow(metric.date, days) : true;
+    }
+    if (res.isHarvested !== 'Yes' && !isWithinWindow) return `Excluded (${status})`;
+    return status;
+}
+
+/** Is this plot one of the card's `Plots Analyzed (Covered)`? */
+function isAnalyzedForCard(res, type, mode, windowDays) {
+    const bucket = getHealthKpiBucket(res, type, mode, windowDays);
+    return getHealthCategories(type, mode).indexOf(bucket) !== -1;
+}
+
 function renderHealthCategoryKPI(type, results) {
     const sentinelOnly = document.getElementById('health-sentinel-only-toggle')?.checked || false;
     
@@ -2231,41 +2265,16 @@ function renderHealthCategoryKPI(type, results) {
 
     results.forEach(res => {
         const metric = getHealthMetricForPlot(res, type, mode);
-        const val = metric.val;
         const date = metric.date;
         const status = metric.status;
 
-        if (germWindowGated && res.inGerminationWindow === 'Yes') {
-            counts[GERM_WINDOW_EXCLUSION]++;
-            plotBuckets[GERM_WINDOW_EXCLUSION].push({ name: res.plotName, status: status === '-' ? '-' : status, date: date });
-            return;
-        }
-
-        if (status === "-" || status === "No Data") {
-            counts['No Data']++;
-            plotBuckets['No Data'].push({ name: res.plotName, status: '-', date: date });
-            return;
-        }
-
-        const isHarvested = res.isHarvested === 'Yes';
-        // The Overall card never applies a window of its own. Each contributor was
-        // already filtered by its own window inside resolveOverallHealthForPlot, so a
-        // value that survived to here is in date by definition. Re-checking overallDate
-        // against the indicator window would wrongly exclude a germination-sourced plot,
-        // which is governed by the longer germination window.
-        const isWithinWindow = (type === 'overall')
-            ? true
-            : isWithinAnalysisWindow(date, effectiveWindowDays(type, res, windowDays));
-
-        let bucket = status;
-        // Excluded: plots which are not harvested but outside the analysis window
-        if (!isHarvested && !isWithinWindow) {
-            bucket = `Excluded (${status})`;
-        }
+        // One decision, shared with the drill-down, so the card and the table agree.
+        const bucket = getHealthKpiBucket(res, type, mode, windowDays);
 
         if (counts[bucket] !== undefined) {
             counts[bucket]++;
-            plotBuckets[bucket].push({ name: res.plotName, status: status, date: date });
+            const shown = (bucket === 'No Data') ? '-' : status;
+            plotBuckets[bucket].push({ name: res.plotName, status: shown, date: date });
         }
     });
 
@@ -2274,7 +2283,17 @@ function renderHealthCategoryKPI(type, results) {
 
     const analyzedEl = document.getElementById(`health-${type}-analyzed`);
     if (analyzedEl) {
-        analyzedEl.textContent = `Plots Analyzed (Covered): ${total}`;
+        const label = `Plots Analyzed (Covered): ${total}`;
+        // A zero is not clickable - nothing to show, and a dead click reads as a bug.
+        if (total > 0) {
+            analyzedEl.innerHTML = `<span role="button" tabindex="0"
+                onclick="showHealthAnalyzedDrillDown('${type}')"
+                onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();showHealthAnalyzedDrillDown('${type}');}"
+                title="Show these ${total} plots in the table"
+                style="cursor: pointer; text-decoration: underline dotted; text-underline-offset: 3px;">${label}</span>`;
+        } else {
+            analyzedEl.textContent = label;
+        }
     }
 
     // Pie Chart
@@ -2605,6 +2624,23 @@ function showHealthDrivingDrillDown(type, status, overallStatus) {
     revealHealthTable();
 }
 
+/**
+ * Drill-down from a card's `Plots Analyzed (Covered)` count: every plot the card
+ * actually counted, across all of its status buckets.
+ *
+ * `includeHarvested` is snapshotted at click time because the card counts over
+ * `getHealthKpiResults`, which drops harvested plots unless that box is ticked. Without
+ * it the table would open more rows than the number advertised.
+ */
+function showHealthAnalyzedDrillDown(type) {
+    clearHealthTableNarrowing();
+    const includeHarvested = (typeof document !== 'undefined')
+        ? !!(document.getElementById('health-include-harvested') || {}).checked
+        : false;
+    activeHealthFilter = { kind: 'analyzed', type: type, includeHarvested: includeHarvested };
+    revealHealthTable();
+}
+
 /** Re-render the table, open it if collapsed, and scroll to it. */
 function revealHealthTable() {
     if (currentHealthResults) renderHealthSatelliteTable(currentHealthResults);
@@ -2629,6 +2665,14 @@ function matchesPanelFilter(res, filter, mode, windowDaysMap) {
         if (filter.overallStatus && res.overallHealth !== filter.overallStatus) return false;
         return isPartialCoverage(res, mode, windowDaysMap);
     }
+    if (filter.kind === 'analyzed') {
+        // Reproduce the card's own pool (getHealthKpiResults) before asking the shared
+        // bucket function, or the table admits rows the card never counted.
+        if (!filter.includeHarvested && res.isHarvested === 'Yes') return false;
+        if (getPreGerminationForMode(res, mode) === 'Yes') return false;
+        const days = windowDaysMap ? windowDaysMap[filter.type] : undefined;
+        return isAnalyzedForCard(res, filter.type, mode, days);
+    }
     if (filter.kind === 'indicatorStatus') {
         // The driving-indicator count is "indicator at status, among plots in one
         // Overall bucket", so the drill-down must narrow on both to match the number.
@@ -2651,6 +2695,9 @@ function describePanelFilter(filter, mode) {
     }
     if (filter.kind === 'coverage') {
         return `${filter.overallStatus || 'Plots'} judged on fewer than 3 indicators`;
+    }
+    if (filter.kind === 'analyzed') {
+        return `${getHealthTypeLabel(filter.type, mode)} — analyzed (covered) plots`;
     }
     if (filter.kind === 'indicatorStatus') {
         const base = `${getHealthTypeLabel(filter.type, mode)}: ${filter.status}`;
@@ -4231,6 +4278,8 @@ if (typeof module !== 'undefined') {
         matchesPlotSearch,
         matchesStatusFilters,
         matchesPanelFilter,
+        getHealthKpiBucket,
+        isAnalyzedForCard,
         describePanelFilter,
         filterResultsByStatus,
         getRowStatusForFilter,
