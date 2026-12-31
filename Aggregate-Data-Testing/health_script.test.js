@@ -6,7 +6,7 @@ const { selectYieldPredictionParameters, extractGrowthStageData } = require('../
 // Ratchets forward to tests.length after every task — represents "tests that existed
 // before the CURRENT task's changes", not a fixed historical constant. If this is not
 // bumped, "new" count keeps counting tests added in past sessions as if they were new.
-const baselineCount = 93;
+const baselineCount = 94;
 
 const tests = [
     {
@@ -2496,13 +2496,92 @@ const tests = [
         }
     },
     {
+        name: 'Each indicator is compared against its OWN previous reading, never itself',
+        fn: () => {
+            // Crop Water Status comes only from Sentinel, which reports on a slower
+            // cadence than Planet. Pairing capture day N with day N-1 for every
+            // indicator alike hands water the SAME reading twice, so it contributes a
+            // flat zero and can never move the trend. Reproduces QA2 caId 6020792.
+            const rec = (date, provider, m) =>
+                ({ capturedDateTime: date, provider: provider,
+                   metrics: { cropMetrics: [m], errorCodes: {} } });
+            const vig = (low, mod) => ({ overallCropVigor: low >= 30 ? 'critical' : 'subOptimal',
+                                         cropVigorArea: { lowVigor: low, moderateVigor: mod, normalVigor: 100 - low - mod } });
+            const wat = (sev, mild) => ({ overallCropWaterStatus: 'subOptimal',
+                                          cropWaterStatusArea: { severeWaterDeficit: sev, mildWaterDeficit: mild,
+                                                                 sufficientWater: 100 - sev - mild } });
+
+            const records = [
+                // Sentinel, water only — the previous water reading, 8 days back
+                rec('2026-12-21T00:00:00Z', 'sentinel2', wat(18.06, 18.06)),      // severity 27.087
+                // Sentinel, water only — the latest water reading
+                rec('2026-12-28T00:00:00Z', 'sentinel2', wat(19.44, 19.44)),      // severity 29.163
+                // Planet, vigor only, on the same day and the next
+                rec('2026-12-28T00:00:00Z', 'planet', vig(19.0, 17.74)),          // severity 27.87
+                rec('2026-12-29T00:00:00Z', 'planet', vig(20.0, 16.81))           // severity 28.405
+            ];
+
+            const h = healthScript.buildHealthHistory(records, null, 20);
+            assert.strictEqual(h[0].day, '2026-12-29');
+            assert.strictEqual(h[1].day, '2026-12-28');
+            assert.strictEqual(h[2].day, '2026-12-21');
+
+            // The newest entry's water is carried forward, so it is tagged with the day
+            // it was really captured on, not the entry's own day.
+            assert.deepStrictEqual(h[0].fallbacks, ['water']);
+            assert.strictEqual(h[0].readingDayByType.greenness, '2026-12-29', 'Vigor is native to 29-Dec');
+            assert.strictEqual(h[0].readingDayByType.water, '2026-12-28', 'Water really came from 28-Dec');
+            assert.strictEqual(h[1].readingDayByType.water, '2026-12-28', 'Same reading on the previous day');
+
+            // Statuses never change, so the trend falls to stage 3. Water's previous
+            // reading is 21-Dec, NOT the identical 28-Dec value sitting on h[1].
+            //   vigor  27.870 -> 28.405  = +0.535
+            //   water  27.087 -> 29.163  = +2.076
+            //   mean                      = +1.306   -> Deteriorating
+            assert.strictEqual(healthScript.computeHealthTrend(h), 'Deteriorating',
+                'Water moved; comparing 28-Dec against itself would have hidden it');
+
+            // Had water been paired with the previous capture DAY, its change would be
+            // zero and vigor alone (+0.535) would still deteriorate -- so prove the
+            // distinction with a case where the two answers genuinely differ: water
+            // falling faster than vigor rises.
+            const falling = [
+                rec('2026-12-21T00:00:00Z', 'sentinel2', wat(40, 20)),            // severity 50
+                rec('2026-12-28T00:00:00Z', 'sentinel2', wat(10, 20)),            // severity 20
+                rec('2026-12-28T00:00:00Z', 'planet', vig(19.0, 17.74)),
+                rec('2026-12-29T00:00:00Z', 'planet', vig(20.0, 16.81))
+            ];
+            const hf = healthScript.buildHealthHistory(falling, null, 20);
+            assert.strictEqual(healthScript.computeHealthTrend(hf), 'Improving',
+                'Water fell 30 points against its own previous reading, outweighing vigor');
+
+            // An indicator with only ONE reading ever is not compared at all.
+            const once = [
+                rec('2026-12-28T00:00:00Z', 'sentinel2', wat(19.44, 19.44)),
+                rec('2026-12-28T00:00:00Z', 'planet', vig(19.0, 17.74)),
+                rec('2026-12-29T00:00:00Z', 'planet', vig(20.0, 16.81))
+            ];
+            const ho = healthScript.buildHealthHistory(once, null, 20);
+            assert.strictEqual(healthScript.computeHealthTrend(ho), 'Deteriorating',
+                'Vigor alone decides; water has no earlier reading to compare against');
+
+            // A single water reading and nothing else is NOT AVAILABLE, not Stable.
+            const waterOnly = healthScript.buildHealthHistory(
+                [rec('2026-12-28T00:00:00Z', 'sentinel2', wat(19.44, 19.44))], null, 20);
+            assert.strictEqual(healthScript.computeHealthTrend(waterOnly), '-');
+        }
+    },
+    {
         name: 'getSeverityBreakdown / getDrivingIndicator / getCriticalIndicators',
         fn: () => {
             healthScript.applyHealthDisplayMode('cropMetricsV2');
             const V2 = 'cropMetricsV2';
+            // Dated relative to today: a hard-coded capture date eventually ages past
+            // the 15-day analysis window and every row silently becomes '-'.
+            const ago = (n) => { const d = new Date(); d.setHours(0,0,0,0); d.setDate(d.getDate() - n); return d.toISOString(); };
             const plot = (name, vigor, nutrition, water) => ({
                 plotName: name, inGerminationWindow: 'No',
-                planetV2Date: '-', sentinelV2Date: '2026-12-16T00:00:00Z',
+                planetV2Date: '-', sentinelV2Date: ago(2),
                 sentinelVigor: vigor, sentinelNutrition: nutrition, sentinelWaterStatus: water
             });
 
@@ -2668,30 +2747,33 @@ const tests = [
             assert.strictEqual(f([
                 cap(same, { greenness: 20, nitrogen: 20, water: 20 }),
                 cap(same, { greenness: 10, nitrogen: 10, water: 10 })
-            ]), 'Deteriorating', 'Mean severity rose by 10, well past the tolerance');
+            ]), 'Deteriorating', 'Mean severity rose by 10');
             assert.strictEqual(f([
                 cap(same, { greenness: 10, nitrogen: 10, water: 10 }),
                 cap(same, { greenness: 20, nitrogen: 20, water: 20 })
             ]), 'Improving');
 
-            // Tolerance of 1: a change at or inside it is Stable
-            assert.strictEqual(healthScript.HEALTH_TREND_TOLERANCE, 1);
+            // No tolerance band: the SIGN of the change decides, however small it is.
+            // The constant HEALTH_TREND_TOLERANCE was ours, never the spec's, and the
+            // application applies none.
+            assert.strictEqual(healthScript.HEALTH_TREND_TOLERANCE, undefined,
+                'The tolerance constant is gone, not merely set to 0');
             assert.strictEqual(f([
                 cap(same, { greenness: 11, nitrogen: 10, water: 10 }),
                 cap(same, { greenness: 10, nitrogen: 10, water: 10 })
-            ]), 'Stable', 'Mean change of 0.33 is inside the tolerance');
+            ]), 'Deteriorating', 'Mean change of +0.33 is a rise');
             assert.strictEqual(f([
-                cap(same, { greenness: 13, nitrogen: 10, water: 10 }),
-                cap(same, { greenness: 10, nitrogen: 10, water: 10 })
-            ]), 'Stable', 'Mean change of exactly 1.0 is not > tolerance, so still Stable');
+                cap(same, { greenness: 10, nitrogen: 10, water: 10 }),
+                cap(same, { greenness: 11, nitrogen: 10, water: 10 })
+            ]), 'Improving', 'Mean change of -0.33 is a fall');
             assert.strictEqual(f([
-                cap(same, { greenness: 14, nitrogen: 10, water: 10 }),
+                cap(same, { greenness: 10.01, nitrogen: 10, water: 10 }),
                 cap(same, { greenness: 10, nitrogen: 10, water: 10 })
-            ]), 'Deteriorating', 'Mean change of 1.33 is past the tolerance');
+            ]), 'Deteriorating', 'Even a hundredth of a point is a rise');
             assert.strictEqual(f([
                 cap(same, { greenness: 10, nitrogen: 10, water: 10 }),
                 cap(same, { greenness: 10, nitrogen: 10, water: 10 })
-            ]), 'Stable', 'No change at all');
+            ]), 'Stable', 'Stable requires an exact tie');
 
             // NOT AVAILABLE when no indicator has both readings
             assert.strictEqual(f([]), '-');

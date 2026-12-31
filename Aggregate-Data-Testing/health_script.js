@@ -839,11 +839,19 @@ var HEALTH_SEVERITY_RANK = { 'Normal': 0, 'Moderate Stress': 1, 'High Stress': 2
  * it is inconclusive:
  *   1. Critical count change      (how many indicators are Critical)
  *   2. Sub-Optimal count change
- *   3. Area severity change       (the fine-grained tie-breaker, within a tolerance)
+ *   3. Area severity change       (the fine-grained tie-breaker)
+ *
+ * There is NO tolerance band at stage 3: the sign of the change decides, and Stable
+ * requires an exact tie. A tolerance of 1 used to sit here; it was never in the spec
+ * and the application applies none (verified on caId 6020792, which the app calls
+ * DETERIORATING on a mean severity change of +0.64).
+ *
+ * "Current" and "previous" are resolved PER INDICATOR, against that indicator's own
+ * two most recent readings. Crop Water Status is Sentinel-only, so its capture days
+ * differ from Planet-backed Crop Vigor / Crop Nutrition as a matter of course; taking
+ * the previous CAPTURE DAY for every indicator alike would compare a carried-forward
+ * water reading against itself and silently contribute a change of zero.
  * ------------------------------------------------------------------------- */
-
-/** Severity change smaller than this counts as no change. */
-var HEALTH_TREND_TOLERANCE = 1;
 
 /**
  * Where each indicator's area breakdown lives, and which slice is bad / middling / good.
@@ -912,48 +920,92 @@ function hasTrendReading(entry, type) {
     return (st !== undefined && st !== null && st !== '-') || (sev !== undefined && sev !== null);
 }
 
-function countStatusAcross(entry, types, wanted) {
-    if (!entry || !entry.statusByType) return 0;
-    return types.filter(t => entry.statusByType[t] === wanted).length;
+/**
+ * One indicator's reading on one history entry, tagged with the day it was actually
+ * CAPTURED on — which is not the entry's own day when the value was carried forward.
+ * Entries built before `readingDayByType` existed fall back to the entry day.
+ */
+function trendReadingAt(entry, type) {
+    if (!hasTrendReading(entry, type)) return null;
+    const st = entry.statusByType ? entry.statusByType[type] : undefined;
+    const sev = entry.severities ? entry.severities[type] : undefined;
+    const day = (entry.readingDayByType && entry.readingDayByType[type])
+        ? entry.readingDayByType[type]
+        : (entry.day || null);
+    return { status: st, severity: (sev === undefined ? null : sev), day: day };
 }
 
 /**
- * Trend for one plot, comparing its two most recent captures.
+ * The reading before `cur` for one indicator: the newest entry carrying a reading
+ * captured on a DIFFERENT day. Scanning for a different day rather than simply taking
+ * history[1] is what keeps Sentinel-only Crop Water Status honest — it reports on its
+ * own cadence, so the previous capture day often carries the very same water reading.
+ */
+function previousTrendReading(history, type, cur) {
+    for (let i = 1; i < history.length; i++) {
+        const r = trendReadingAt(history[i], type);
+        if (!r) continue;
+        if (cur && r.day && cur.day && r.day === cur.day) continue;
+        return r;
+    }
+    return null;
+}
+
+function countStatusAcross(readings, types, wanted) {
+    return types.filter(t => readings[t] && readings[t].status === wanted).length;
+}
+
+/**
+ * Trend for one plot: its latest reading of each indicator against that indicator's
+ * own previous reading.
  *
- * Counts and severities are taken over the indicators that have a reading in BOTH
- * captures. Counting an indicator present in only one would let a missing reading look
- * like a recovery: an indicator that disappears drops out of the Critical count and the
- * plot would report Improving on no evidence.
+ * Counts and severities are taken over the indicators that have BOTH a latest and an
+ * earlier reading. An indicator present only once is not compared: counting it would
+ * let a missing reading look like a recovery, since it drops out of the Critical count
+ * and the plot would report Improving on no evidence.
+ *
+ * An indicator is never compared against itself. Crop Water Status comes only from
+ * Sentinel, so it is routinely carried forward onto Planet capture days; pairing day N
+ * with day N-1 would hand it the same reading twice and contribute a flat zero to the
+ * severity change.
  */
 function computeHealthTrend(history) {
     if (!Array.isArray(history) || history.length < 2) return '-';
-    const cur = history[0], prev = history[1];
-    if (!cur || !prev) return '-';
+    const cur = history[0];
+    if (!cur) return '-';
 
     const types = trendIndicatorsFor(cur);
-    const compared = types.filter(t => hasTrendReading(cur, t) && hasTrendReading(prev, t));
+    const current = {}, previous = {};
+    const compared = [];
+    types.forEach(t => {
+        const c = trendReadingAt(cur, t);
+        if (!c) return;
+        const p = previousTrendReading(history, t, c);
+        if (!p) return;
+        current[t] = c; previous[t] = p; compared.push(t);
+    });
     if (compared.length === 0) return '-';   // NOT AVAILABLE
 
-    const criticalChange = countStatusAcross(cur, compared, 'Critical')
-                         - countStatusAcross(prev, compared, 'Critical');
+    const criticalChange = countStatusAcross(current, compared, 'Critical')
+                         - countStatusAcross(previous, compared, 'Critical');
     if (criticalChange > 0) return 'Deteriorating';
     if (criticalChange < 0) return 'Improving';
 
-    const subOptimalChange = countStatusAcross(cur, compared, 'Sub-Optimal')
-                           - countStatusAcross(prev, compared, 'Sub-Optimal');
+    const subOptimalChange = countStatusAcross(current, compared, 'Sub-Optimal')
+                           - countStatusAcross(previous, compared, 'Sub-Optimal');
     if (subOptimalChange > 0) return 'Deteriorating';
     if (subOptimalChange < 0) return 'Improving';
 
     // Last resort: the area severity of each indicator, averaged over those compared.
+    // No tolerance band — the sign decides, and Stable means an exact tie.
     const withSeverity = compared.filter(t =>
-        cur.severities && prev.severities &&
-        cur.severities[t] !== null && cur.severities[t] !== undefined &&
-        prev.severities[t] !== null && prev.severities[t] !== undefined);
+        current[t].severity !== null && current[t].severity !== undefined &&
+        previous[t].severity !== null && previous[t].severity !== undefined);
     if (withSeverity.length > 0) {
-        const delta = withSeverity.reduce((sum, t) => sum + (cur.severities[t] - prev.severities[t]), 0)
+        const delta = withSeverity.reduce((sum, t) => sum + (current[t].severity - previous[t].severity), 0)
                     / withSeverity.length;
-        if (delta > HEALTH_TREND_TOLERANCE) return 'Deteriorating';
-        if (delta < -HEALTH_TREND_TOLERANCE) return 'Improving';
+        if (delta > 0) return 'Deteriorating';
+        if (delta < 0) return 'Improving';
     }
     return 'Stable';
 }
@@ -1017,6 +1069,10 @@ function buildHealthHistory(v2Records, harvestDateObj, limit, opts) {
 
     let carry = { vigor: '-', nutrition: '-', water: '-' };
     let carrySev = { greenness: null, nitrogen: null, water: null };
+    // The day each indicator's value was really captured on. It diverges from the
+    // entry's own day whenever a value is carried forward, which for Sentinel-only
+    // Crop Water Status is the normal case rather than an exception.
+    let carryDay = { greenness: null, nitrogen: null, water: null };
     const history = [];
 
     days.forEach(day => {
@@ -1037,11 +1093,17 @@ function buildHealthHistory(v2Records, harvestDateObj, limit, opts) {
         const water = readFrom(sentinel, 'overallCropWaterStatus');
 
         const fallbacks = [];
+        const readingDay = {
+            greenness: vigor === '-' ? carryDay.greenness : day,
+            nitrogen: nutrition === '-' ? carryDay.nitrogen : day,
+            water: water === '-' ? carryDay.water : day
+        };
         if (vigor === '-') { vigor = carry.vigor; if (vigor !== '-') fallbacks.push('vigor'); }
         if (nutrition === '-') { nutrition = carry.nutrition; if (nutrition !== '-') fallbacks.push('nutrition'); }
         let waterVal = water;
         if (waterVal === '-') { waterVal = carry.water; if (waterVal !== '-') fallbacks.push('water'); }
         carry = { vigor: vigor, nutrition: nutrition, water: waterVal };
+        carryDay = { greenness: readingDay.greenness, nitrogen: readingDay.nitrogen, water: readingDay.water };
 
         // Area severities, read from the same record the status came from and carried
         // forward on the same rule, so status and severity never describe different days.
@@ -1065,6 +1127,7 @@ function buildHealthHistory(v2Records, harvestDateObj, limit, opts) {
         const germRec = inGermStage ? germinationAt(day) : null;
         const germStatus = germRec ? germinationToMetricStatus(germRec.data && germRec.data.cropGermination) : '-';
         const germSeverity = germRec ? computeGerminationSeverity(germRec) : null;
+        readingDay.germination = germRec ? utcDayKey(germRec.date) : null;
 
         const statuses = [vigor, nutrition, waterVal].map(formatCropMetricStatus);
         const statusByType = {
@@ -1087,6 +1150,7 @@ function buildHealthHistory(v2Records, harvestDateObj, limit, opts) {
                 greenness: sevVigor, nitrogen: sevNutrition, water: sevWater,
                 germination: germSeverity
             },
+            readingDayByType: readingDay,
             criticalCount: statuses.filter(st => st === 'Critical').length,
             subOptimalCount: statuses.filter(st => st === 'Sub-Optimal').length,
             fallbacks: fallbacks
@@ -1962,7 +2026,10 @@ async function handleLoadHealthData() {
                 metricsShape: satResult?.metricsShape || 'none',
                 scoredObservations: satResult?.scoredObservations || 0,
                 appSummary: appSummary,
-                healthHistory: buildHealthHistory(satV2Records, harvestDateObj, 6,
+                // 20 days, not 6: Crop Water Status is Sentinel-only and reports on its
+                // own cadence, so its PREVIOUS reading can sit several Planet-only
+                // capture days back. The Trend tooltip still shows the newest 6.
+                healthHistory: buildHealthHistory(satV2Records, harvestDateObj, 20,
                     { germWindow: germWindow, germRecords: germRecordsForTrend }),
                 isPreGerminationV2: satResult?.preGerminationV2 || '-',
                 // --- Satellite: latest Planet ---
@@ -3309,7 +3376,7 @@ function renderHealthSatelliteTable(results) {
                 reason = 'first observation';
             }
             const histTip = hist.length
-                ? hist.map(h => `${formatCellDate(h.date)}: ${h.status}${h.fallbacks && h.fallbacks.length ? ' (carried: ' + h.fallbacks.join(', ') + ')' : ''}`).join('\n')
+                ? hist.slice(0, 6).map(h => `${formatCellDate(h.date)}: ${h.status}${h.fallbacks && h.fallbacks.length ? ' (carried: ' + h.fallbacks.join(', ') + ')' : ''}`).join('\n')
                 : 'No scored V2 observations for this plot';
             trendCellHtml = `
                 <td style="padding: 0.75rem;" title="${histTip}">
@@ -4464,7 +4531,6 @@ if (typeof module !== 'undefined') {
         trendIndicatorsFor,
         hasTrendReading,
         AREA_SEVERITY_SPEC,
-        HEALTH_TREND_TOLERANCE,
         getHealthTrendColor,
         getHealthTrendIcon,
         getIndicatorsAtStatus,
